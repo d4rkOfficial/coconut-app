@@ -157,6 +157,8 @@
     'body:not(:has([data-sf="toolbar"])) [data-sf="content"] > div:first-child{padding-top:calc(var(--coconut-titlebar-h) + 1.75rem) !important;}',
     "#coconut-window-controls{position:fixed;top:0;right:6px;height:var(--coconut-titlebar-h);display:flex;align-items:center;gap:1px;",
     "z-index:2147482000;user-select:none;-webkit-user-select:none;mix-blend-mode:difference;color:#fff;}",
+    "#coconut-window-controls.in-toolbar{position:relative;top:auto;right:auto;height:auto;margin-left:auto;flex:0 0 auto;mix-blend-mode:normal;color:var(--theme-tabs-text,currentColor);}",
+    "#coconut-window-controls.in-toolbar button:hover{background:color-mix(in srgb,currentColor 14%,transparent);}",
     "#coconut-window-controls button{display:grid;place-items:center;width:28px;height:24px;padding:0;margin:0;border:0;",
     "border-radius:5px;background:transparent;color:inherit;cursor:pointer;font:inherit;}",
     "#coconut-window-controls button:hover{background:rgba(255,255,255,0.22);}",
@@ -363,7 +365,7 @@
   };
 
   // —— 预热图标缓存 ——
-  // 启动器已经把 batch-icons 本地化成 /icons/*.webp，这里把同一批 URL 塞进工具箱
+  // 启动器已经把工坊 batch-images 本地化成 /icons/*.webp，这里把同一批 URL 塞进工具箱
   // 自己的 CacheStorage（data-cdn），工具箱就不会再为这些图发请求。
   const WARM_FLAG = "coconut-shell:icons-warmed";
   const warmIconCache = async () => {
@@ -378,11 +380,18 @@
     const urls = new Set();
     for (const entity of ["character", "weapon", "echo", "echo-set"]) {
       try {
-        const response = await fetch(`/api/v1/batch-icons/${entity}`, { cache: "no-store" });
+        const response = await fetch(
+          `/api/game/batch-images?entity=${encodeURIComponent(entity)}`,
+          { cache: "no-store" },
+        );
         if (!response.ok) continue;
         const payload = await response.json();
-        if (payload && typeof payload === "object") {
-          for (const value of Object.values(payload)) {
+        const map =
+          payload && payload.images && typeof payload.images === "object"
+            ? payload.images[entity]
+            : payload;
+        if (map && typeof map === "object") {
+          for (const value of Object.values(map)) {
             if (typeof value === "string" && value.startsWith("http://127.0.0.1")) {
               urls.add(value);
             }
@@ -690,12 +699,19 @@
     return true;
   };
 
+  const mountCluster = () => {
+    const toolbar = document.querySelector('[data-sf="toolbar"]:not([role="toolbar"])');
+    const parent = toolbar || document.body;
+    if (cluster.parentElement !== parent) parent.appendChild(cluster);
+    cluster.classList.toggle("in-toolbar", Boolean(toolbar));
+  };
+
   // —— 挂载 / 自愈 ——
   let scheduled = false;
   let lastHeavy = 0;
   const sync = () => {
     if (!style.isConnected) (document.head || document.documentElement).appendChild(style);
-    if (!cluster.isConnected) document.body.appendChild(cluster);
+    mountCluster();
     measure();
     clampAssistant();
     // 全量文本改写 / 面板扫描比较重，限制到 4 次/秒

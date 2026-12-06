@@ -28,7 +28,7 @@ Tauri 桌面启动器：本地打开椰果工具箱，并自动接管 AI 助手�
 │                                    │
 │  ┌─ 47821 ──────────────────────┐  │
 │  │ 工具箱静态文件                 │  │
-│  │ /api/* -> 官方 API 反向代理     │  │
+│  │ /api/game/* -> 工坊；其余 -> 官方 API │  │
 │  └───────────────────────────────┘  │
 │  ┌─ 8765 ───────────────────────┐  │
 │  │ WS 接管 / 插件宿主 / 浮层宿主   │  │
@@ -198,7 +198,7 @@ cp manifest.json src-tauri/toolbox-static/manifest.json
   用户之后自己改成别的值就立即让位；
 - 屏蔽「缓存清理」入口：设置 → 数据 里的「缓存清理」导航按钮隐藏（「全部清理 / 清理本类」也一并隐藏）。
   注意这只挡 UI，工具箱内置 AI 仍可用 <code>set_setting clear_cache</code>；
-- 图标缓存预热：打开工具箱后读本机 <code>/api/v1/batch-icons/*</code>，把这些
+- 图标缓存预热：打开工具箱后读本机 <code>/api/game/batch-images?entity=*</code>，把这些
   <code>/icons/*.webp</code> 塞进工具箱自己的 CacheStorage <code>data-cdn</code>，
   避免它再为同一批图发请求（每次会话只做一次，记在 <code>sessionStorage</code>）；
 - AI 助手悬浮窗（<code>.ai-assistant</code>）让出标题栏：工具箱全尺寸时高度按
@@ -266,7 +266,7 @@ dist\coconut-app.exe
 
 - Windows WebView2 Runtime
 - 无需 Node / git / pnpm
-- 游戏数据未缓存时，<code>/api/*</code> 反代到官方 API，需要网络
+- 游戏数据未缓存时，<code>/api/game/*</code> 反代到工坊游戏数据接口，其它 <code>/api/*</code> 仍反代官方 API，需要网络
 - 点「检查游戏数据版本更新」可把 API 数据与图标拉到本地（先增量后全量），之后优先读本地文件
 - 拉取期间主按钮是红色的「停止更新」，点它随时停止；停止后即可正常启动工具箱
 - 免费模型和 AI 助手仍然需要网络
@@ -686,17 +686,16 @@ builtin/
 
 「检查游戏数据版本更新」按钮：
 
-1. 请求上游 <code>/api/v1/version/latest</code>，与本地缓存的版本比较；
-2. 发现新版本时按钮变为 <code>更新到 v3.7</code>；
+1. 请求工坊 <code>/api/game/version/available</code> 的 <code>latest</code>，与本地缓存的版本比较；
+2. 发现新版本时按钮变为 <code>更新到 4.0.0+2</code>；
 3. 再次点击开始拉取，**优先增量、再做全量**：
 
-   - 先拉「清单类」：<code>/api/v1/version/latest</code> / <code>available</code>、
-     character / weapon / echo / echo-set 列表、<code>/api/v1/batch-icons/*</code>；
+   - 先拉「清单类」：<code>version/available</code>、character / weapon / echo / echo-set 列表、
+     <code>batch-images?entity=*</code>；
    - 版本与本地一致 → **增量**：只补本地缺失的实体路径
-     （<code>/api/v1/info/…</code>、角色的 v2/v3 详情、<code>/recommend-weapon/…</code>），
-     已有条目直接沿用；缺口为 0 时一条都不拉；
-   - 版本变化或本地无缓存 → **全量**：重新拉取所有实体条目；
-4. 图标本地化：把 <code>batch-icons</code> 里的远程图片下载下来，解码后**重新编码成
+     （<code>/api/game/info/…</code>），已有条目直接沿用；缺口为 0 时一条都不拉；
+   - 版本变化或本地无缓存 / 旧版 <code>/api/v1</code> 缓存 → **全量**：重新拉取所有实体条目；
+4. 图标本地化：把 <code>batch-images</code> 响应里的远程图片下载下来，解码后**重新编码成
    无损 webp** 落盘，再把 JSON 里的地址改成本机
    <code>http://127.0.0.1:47821/icons/&lt;hash&gt;.webp</code>（已存在则跳过下载）；
 5. 写入：
@@ -706,8 +705,8 @@ builtin/
 %APPDATA%\com.coconut.launcher\icons\*.webp      本地图标
 ~~~
 
-之后本地 Rust 服务的 <code>/api/*</code> 优先返回本地条目，<code>/icons/*</code> 直接读磁盘，
-本地没有的 <code>/api/*</code> 路径才回源上游。
+之后本地 Rust 服务的 <code>/api/game/*</code> 优先返回本地条目，<code>/icons/*</code> 直接读磁盘，
+本地没有的 <code>/api/game/*</code> 路径才回源工坊；其它 <code>/api/*</code> 仍回源工具箱官方 API。
 
 > 拉取期间主按钮会变成红色的「停止更新」：点它立刻停止拉取，不会写入半截数据；
 > 想进工具箱就先停止，再点「启动工具箱」。

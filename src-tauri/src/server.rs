@@ -35,6 +35,8 @@ pub const WS_PORT: u16 = 8765;
 /// 换成 127.0.0.1 的另一个端口就变成同站（SameSite 只看站点，不看端口）。
 pub const WORKSHOP_PORT: u16 = 47822;
 const API_UPSTREAM: &str = "https://wuwa-afyg-tool.200503.xyz";
+/// 工坊（分享站）游戏数据接口：工具箱新版本的数据源。
+const GAME_API_UPSTREAM: &str = "https://wuwa-afyg-share.200503.xyz/api/game";
 const DIST_MANIFEST_URL: &str =
     "https://github.com/d4rkOfficial/wuwa-afyg-tool/releases/latest/download/manifest.json";
 const DIST_ARCHIVE_URL: &str =
@@ -712,7 +714,7 @@ async fn api_proxy(
         .unwrap_or(false);
 
     if method == Method::GET && !localized {
-        let key = format!("/api/{path}");
+        let key = api_cache_key(&path, query.as_deref());
         if let Some(value) = state.game.read().await.entries.get(&key).cloned() {
             let mut response = Json(value).into_response();
             response.headers_mut().insert(
@@ -729,7 +731,12 @@ async fn api_proxy(
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "request too large").into_response(),
     };
 
-    let mut url = format!("{API_UPSTREAM}/api/{path}");
+    let mut url = if is_game_path(&path) {
+        let rest = path.strip_prefix("game/").unwrap_or("");
+        format!("{GAME_API_UPSTREAM}/{rest}")
+    } else {
+        format!("{API_UPSTREAM}/api/{path}")
+    };
     if let Some(query) = query {
         url.push('?');
         url.push_str(&query);
@@ -1124,13 +1131,45 @@ async fn fetch_remote_json(client: &reqwest::Client, path: &str) -> Result<Value
         .map_err(|error| format!("响应不是 JSON：{error}"))
 }
 
+fn is_game_path(path: &str) -> bool {
+    path == "game" || path.starts_with("game/")
+}
+
+/// 缓存键必须包含 query（`/api/game/batch-images?entity=...` 不能共用同一份）。
+fn api_cache_key(path: &str, query: Option<&str>) -> String {
+    match query.filter(|value| !value.is_empty()) {
+        Some(value) => format!("/api/{path}?{value}"),
+        None => format!("/api/{path}"),
+    }
+}
+
+async fn fetch_game_json(client: &reqwest::Client, path: &str) -> Result<Value, String> {
+    let url = format!("{GAME_API_UPSTREAM}{path}");
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(45))
+        .send()
+        .await
+        .map_err(|error| format!("工坊请求失败：{error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("工坊 HTTP {}", response.status()));
+    }
+    response
+        .json::<Value>()
+        .await
+        .map_err(|error| format!("工坊数据解析失败：{error}"))
+}
+
 fn encode_name(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
 fn list_names(value: &Value) -> Vec<String> {
-    value
-        .as_array()
+    let items = value
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array());
+    items
         .map(|items| {
             items
                 .iter()
@@ -1339,8 +1378,8 @@ impl PluginBridge for ServerBridge {
         if launcher.is_empty() {
             return Err("还没有记录启动器首页地址".to_string());
         }
-        let target = tauri::Url::parse(&launcher)
-            .map_err(|error| format!("启动器地址无效：{error}"))?;
+        let target =
+            tauri::Url::parse(&launcher).map_err(|error| format!("启动器地址无效：{error}"))?;
         state.log("plugin", "回到启动器");
         window
             .navigate(target)
@@ -1657,12 +1696,17 @@ pub async fn check_game_update(state: &ServerState) -> Result<Value, String> {
         ))
         .await;
     let remote = tokio::select! {
-        result = fetch_remote_json(&state.client, "/api/v1/version/latest") => result?,
+        result = fetch_game_json(&state.client, "/version/available") => result?,
         _ = cancel_watch(state, token) => return Err(stopped(state).await),
     };
-    let remote = remote.as_str().unwrap_or("").trim().to_string();
+    let remote = remote
+        .get("latest")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if remote.is_empty() {
-        return Err("上游没有返回游戏数据版本".into());
+        return Err("工坊没有返回游戏数据版本".into());
     }
     let local = state.game.read().await.version.clone();
     state
@@ -1699,50 +1743,59 @@ pub async fn check_game_update(state: &ServerState) -> Result<Value, String> {
     }))
 }
 
-/// 列表类路径：可用版本 + 4 个列表 + 4 个图标表（图标会本地化成 webp）。
-const GAME_LIST_PATHS: &[&str] = &[
-    "/api/v1/version/available",
-    "/api/v1/list/character",
-    "/api/v1/list/weapon",
-    "/api/v1/list/echo",
-    "/api/v1/list/echo-set",
-    "/api/v1/batch-icons/character",
-    "/api/v1/batch-icons/weapon",
-    "/api/v1/batch-icons/echo",
-    "/api/v1/batch-icons/echo-set",
+/// 工坊缓存路径 → 工坊接口路径（列表与图标）。
+const GAME_LIST_PATHS: &[(&str, &str)] = &[
+    ("/api/game/list/character", "/list/character"),
+    ("/api/game/list/weapon", "/list/weapon"),
+    ("/api/game/list/echo", "/list/echo"),
+    ("/api/game/list/echo-set", "/list/echo-set"),
+    (
+        "/api/game/batch-images?entity=character",
+        "/batch-images?entity=character",
+    ),
+    (
+        "/api/game/batch-images?entity=weapon",
+        "/batch-images?entity=weapon",
+    ),
+    (
+        "/api/game/batch-images?entity=echo",
+        "/batch-images?entity=echo",
+    ),
+    (
+        "/api/game/batch-images?entity=echo-set",
+        "/batch-images?entity=echo-set",
+    ),
 ];
 
 fn is_entity_path(path: &str) -> bool {
-    path.starts_with("/api/v1/info/")
+    path.starts_with("/api/game/info/")
+        || path.starts_with("/api/v1/info/")
         || path.starts_with("/api/v2/info/")
         || path.starts_with("/api/v3/info/")
         || path.starts_with("/api/v1/recommend-weapon/")
+}
+
+fn game_remote_path(cache_key: &str) -> Option<&str> {
+    cache_key.strip_prefix("/api/game")
 }
 
 /// 由列表展开出需要逐条拉取的实体路径。
 fn entity_paths(entries: &HashMap<String, Value>) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for path in GAME_LIST_PATHS {
-        if !path.starts_with("/api/v1/list/") {
+    for (cache_key, _) in GAME_LIST_PATHS {
+        if !cache_key.starts_with("/api/game/list/") {
             continue;
         }
-        let Some(value) = entries.get(*path) else {
+        let Some(value) = entries.get(*cache_key) else {
             continue;
         };
-        let entity = path.rsplit('/').next().unwrap_or("");
+        let entity = cache_key.rsplit('/').next().unwrap_or("");
         for name in list_names(value) {
             let encoded = encode_name(&name);
-            let mut push = |candidate: String| {
-                if seen.insert(candidate.clone()) {
-                    paths.push(candidate);
-                }
-            };
-            push(format!("/api/v1/info/{entity}/{encoded}"));
-            if entity == "character" {
-                push(format!("/api/v2/info/character/{encoded}"));
-                push(format!("/api/v3/info/character/{encoded}"));
-                push(format!("/api/v1/recommend-weapon/{encoded}"));
+            let candidate = format!("/api/game/info/{entity}/{encoded}");
+            if seen.insert(candidate.clone()) {
+                paths.push(candidate);
             }
         }
     }
@@ -1764,40 +1817,46 @@ async fn fetch_game_lists(
             "Reading the game data version…"
         ))
         .await;
-    let version = tokio::select! {
-        result = fetch_remote_json(&state.client, "/api/v1/version/latest") => result?,
+    let version_value = tokio::select! {
+        result = fetch_game_json(&state.client, "/version/available") => result?,
         _ = cancel_watch(state, token) => return Err(stopped(state).await),
     };
-    let version = version.as_str().unwrap_or("").trim().to_string();
+    let version = version_value
+        .get("latest")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if version.is_empty() {
-        return Err("上游没有返回游戏数据版本".into());
+        return Err("工坊没有返回游戏数据版本".into());
     }
 
     let mut entries: HashMap<String, Value> = HashMap::new();
-    entries.insert("/api/v1/version/latest".to_string(), json!(version));
+    entries.insert("/api/game/version/available".to_string(), version_value);
 
     state
         .set_progress(tr!(
             lang,
-            "正在读取游戏数据列表…",
-            "正在讀取遊戲資料清單…",
-            "ゲームデータ一覧を読み込み中…",
-            "게임 데이터 목록 읽는 중…",
-            "Reading the game data lists…"
+            "正在从工坊读取游戏数据…",
+            "正在從工坊讀取遊戲資料…",
+            "工房からゲームデータを読み込み中…",
+            "공방에서 게임 데이터 읽는 중…",
+            "Reading game data from the workshop…"
         ))
         .await;
-    for path in GAME_LIST_PATHS {
+    for (cache_key, remote_path) in GAME_LIST_PATHS {
         if state.is_cancelled(token) {
             return Err(stopped(state).await);
         }
         let mut value = tokio::select! {
-            result = fetch_remote_json(&state.client, path) => result?,
+            result = fetch_game_json(&state.client, remote_path) => result?,
             _ = cancel_watch(state, token) => return Err(stopped(state).await),
         };
-        if path.starts_with("/api/v1/batch-icons/") {
-            value = localize_icons(state, token, &value).await?;
+        if remote_path.starts_with("/batch-images") {
+            let entity = remote_path.rsplit("entity=").next().unwrap_or("");
+            value = localize_icons(state, token, &value, entity).await?;
         }
-        entries.insert((*path).to_string(), value);
+        entries.insert((*cache_key).to_string(), value);
     }
     Ok((version, entries))
 }
@@ -1824,7 +1883,10 @@ async fn fetch_entity_paths(
             if state.is_cancelled(token) {
                 return (path, Err(CANCELLED.to_string()));
             }
-            let result = fetch_remote_json(&client, &path).await;
+            let result = match game_remote_path(&path) {
+                Some(remote) => fetch_game_json(&client, remote).await,
+                None => fetch_remote_json(&client, &path).await,
+            };
             let current = done.fetch_add(1, Ordering::SeqCst) + 1;
             if current == total || current % 12 == 0 {
                 state
@@ -1877,11 +1939,7 @@ fn transcode_webp(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-async fn ensure_icon(
-    state: &Arc<ServerState>,
-    token: usize,
-    url: &str,
-) -> Result<String, String> {
+async fn ensure_icon(state: &Arc<ServerState>, token: usize, url: &str) -> Result<String, String> {
     if state.is_cancelled(token) {
         return Err(CANCELLED.to_string());
     }
@@ -1923,9 +1981,16 @@ async fn localize_icons(
     state: &Arc<ServerState>,
     token: usize,
     value: &Value,
+    entity: &str,
 ) -> Result<Value, String> {
-    let Some(map) = value.as_object() else {
-        return Ok(value.clone());
+    let wrapped = value.get("images").and_then(Value::as_object);
+    let map = match wrapped {
+        Some(images) => images
+            .get(entity)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default(),
+        None => value.as_object().cloned().unwrap_or_default(),
     };
     let pairs: Vec<(String, String)> = map
         .iter()
@@ -1984,11 +2049,17 @@ async fn localize_icons(
     if state.is_cancelled(token) {
         return Err(stopped(state).await);
     }
-    let mut out = serde_json::Map::new();
+    let mut localized = serde_json::Map::new();
     for (name, value) in results.into_iter().flatten() {
-        out.insert(name, value);
+        localized.insert(name, value);
     }
-    Ok(Value::Object(out))
+    if wrapped.is_some() {
+        let mut out = value.clone();
+        out["images"][entity] = Value::Object(localized);
+        Ok(out)
+    } else {
+        Ok(Value::Object(localized))
+    }
 }
 
 fn stamp_now() -> String {
@@ -2041,10 +2112,7 @@ pub async fn update_game_data(state: &Arc<ServerState>) -> Result<Value, String>
 }
 
 /// 优先增量：版本没变就只补缺失实体；版本变了或缺缓存则全量。
-async fn update_game_data_inner(
-    state: &Arc<ServerState>,
-    token: usize,
-) -> Result<Value, String> {
+async fn update_game_data_inner(state: &Arc<ServerState>, token: usize) -> Result<Value, String> {
     let lang = state.lang().await;
     let (version, mut entries) = fetch_game_lists(state, token).await?;
     let needed = entity_paths(&entries);
@@ -2053,7 +2121,11 @@ async fn update_game_data_inner(
     let mut mode = "full";
     let mut jobs = needed.clone();
 
-    if !cache.entries.is_empty() && cache.version == version {
+    let legacy_cache = cache.entries.keys().any(|key| {
+        key.starts_with("/api/v1/") || key.starts_with("/api/v2/") || key.starts_with("/api/v3/")
+    });
+
+    if !cache.entries.is_empty() && cache.version == version && !legacy_cache {
         mode = "incremental";
         let missing: Vec<String> = needed
             .iter()
@@ -2469,10 +2541,7 @@ async fn download_archive_source(
     Ok(Bytes::from(data))
 }
 
-async fn download_toolbox_archive(
-    state: &Arc<ServerState>,
-    token: usize,
-) -> Result<Bytes, String> {
+async fn download_toolbox_archive(state: &Arc<ServerState>, token: usize) -> Result<Bytes, String> {
     let lang = state.lang().await;
     let mut failures: Vec<String> = Vec::new();
     let mut switches = 0usize;
@@ -2688,10 +2757,7 @@ async fn update_toolbox_with_token(
     result
 }
 
-async fn update_toolbox_inner(
-    state: &Arc<ServerState>,
-    token: usize,
-) -> Result<Value, String> {
+async fn update_toolbox_inner(state: &Arc<ServerState>, token: usize) -> Result<Value, String> {
     let lang = state.lang().await;
     if state.is_cancelled(token) {
         return Err(stopped(state).await);
@@ -2984,23 +3050,24 @@ mod tests {
     fn entity_paths_expand_character_lists() {
         let mut entries = HashMap::new();
         entries.insert(
-            "/api/v1/list/character".to_string(),
-            json!([{ "name": "今汐" }]),
+            "/api/game/list/character".to_string(),
+            json!({ "items": [{ "name": "今汐" }] }),
         );
         let paths = entity_paths(&entries);
-        assert_eq!(paths.len(), 4);
-        assert!(paths
-            .iter()
-            .any(|path| path.starts_with("/api/v1/info/character/")));
-        assert!(paths
-            .iter()
-            .any(|path| path.starts_with("/api/v2/info/character/")));
-        assert!(paths
-            .iter()
-            .any(|path| path.starts_with("/api/v3/info/character/")));
-        assert!(paths
-            .iter()
-            .any(|path| path.starts_with("/api/v1/recommend-weapon/")));
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0], "/api/game/info/character/%E4%BB%8A%E6%B1%90");
+    }
+
+    #[test]
+    fn api_cache_key_keeps_entity_query() {
+        assert_eq!(
+            api_cache_key("game/batch-images", Some("entity=character")),
+            "/api/game/batch-images?entity=character"
+        );
+        assert_eq!(
+            api_cache_key("game/list/character", None),
+            "/api/game/list/character"
+        );
     }
 
     #[test]

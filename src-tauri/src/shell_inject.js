@@ -333,23 +333,7 @@
   // —— 屏蔽工具箱自带的「缓存清理」入口 ——
   // 它其实是设置弹窗左侧导航里的一个按钮（数据 → 连接配置 / 缓存清理 / 归档管理）。
   // 数据由启动器本地提供，清缓存只会让工具箱重新拉一遍，还容易让人以为删了本地数据。
-  const CACHE_TITLE = "缓存清理";
-  const hideCachePanel = () => {
-    for (const button of document.querySelectorAll("button")) {
-      if (button.dataset.coconutHidden) continue;
-      if ((button.textContent || "").trim() !== CACHE_TITLE) continue;
-      button.dataset.coconutHidden = "1";
-      button.style.display = "none";
-    }
-    // 兜底：万一从别的路径进到缓存面板，把清理按钮也藏掉
-    for (const button of document.querySelectorAll("button")) {
-      const label = (button.textContent || "").trim();
-      if (label !== "全部清理" && label !== "清理本类") continue;
-      if (button.dataset.coconutHidden) continue;
-      button.dataset.coconutHidden = "1";
-      button.style.display = "none";
-    }
-  };
+
 
   // —— AI 助手悬浮窗：别顶到沉浸式标题栏下面 ——
   // 工具箱全尺寸时高度是 window.innerHeight - 24，位置还可能被拖到 y≈12，
@@ -720,7 +704,6 @@
       lastHeavy = now;
       applyToastOverride();
       rewriteProviders(document.body);
-      hideCachePanel();
       hideWsPanel();
       keepWsEnabled();
       rewriteWorkshop();
@@ -754,7 +737,6 @@
   setInterval(() => {
     measure();
     applyToastOverride();
-    hideCachePanel();
     hideWsPanel();
     keepWsEnabled();
     clampAssistant();

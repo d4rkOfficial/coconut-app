@@ -330,24 +330,6 @@
     }
   };
 
-  // —— 屏蔽工具箱自带的「缓存清理」入口 ——
-  // 它其实是设置弹窗左侧导航里的一个按钮（数据 → 连接配置 / 缓存清理 / 归档管理）。
-  // 数据由启动器本地提供，清缓存只会让工具箱重新拉一遍，还容易让人以为删了本地数据。
-
-
-  // —— AI 助手悬浮窗：别顶到沉浸式标题栏下面 ——
-  // 工具箱全尺寸时高度是 window.innerHeight - 24，位置还可能被拖到 y≈12，
-  // 正好压住我们的标题栏。CSS 限制最大高度，并把 top 顶到标题栏下方。
-  const clampAssistant = () => {
-    const panel = document.querySelector(".ai-assistant");
-    if (!panel) return;
-    const minTop = titlebarHeight() + 8;
-    const top = Number.parseFloat(panel.style.top || "");
-    if (Number.isFinite(top) && top < minTop) {
-      panel.style.top = `${Math.round(minTop)}px`;
-    }
-  };
-
   // —— 预热图标缓存 ——
   // 启动器已经把工坊 batch-images 本地化成 /icons/*.webp，这里把同一批 URL 塞进工具箱
   // 自己的 CacheStorage（data-cdn），工具箱就不会再为这些图发请求。

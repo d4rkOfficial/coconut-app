@@ -78,7 +78,7 @@ self.addEventListener('activate', (event) => {
   })());
 });
 "#;
-// 注入工具箱的沉浸式外壳脚本（run_js）。
+// 注入工具箱的沉浸式外壳脚本（script 工具 action=run）。
 const SHELL_INJECT: &str = include_str!("shell_inject.js");
 /// 沉浸式标题栏的缩放范围（Ctrl + - / = 调整，步进 5%）。
 const ZOOM_MIN: f64 = 0.9;
@@ -132,7 +132,7 @@ pub struct ServerState {
     pub lang: RwLock<Lang>,
     /// WS 帧广播：debug 插件订阅用。
     pub frames: tokio::sync::broadcast::Sender<Value>,
-    /// 最后一个「有 run_js 的」页面会话：插件的宿主调用优先用它，
+    /// 最后一个「有 script 工具的」页面会话：插件的宿主调用优先用它，
     /// 免去「刚建立 / 正要关闭」那一瞬间在 hub 里找不到会话的尴尬。
     pub page_session: RwLock<Option<Arc<WsSession>>>,
     /// 上面这个开关的落盘位置（data_dir/settings.json）。
@@ -205,7 +205,7 @@ impl WsSession {
                         .to_string())
                 } else {
                     // 工具箱的 result 是 {type,id,ok,data}，data 才是工具返回值：
-                    // run_js -> {value,logs}，其它工具 -> 工具自己的对象。
+                    // script -> {value,logs}，其它工具 -> 工具自己的对象。
                     Ok(value.get("data").cloned().unwrap_or_else(|| {
                         let mut payload = value;
                         if let Some(object) = payload.as_object_mut() {
@@ -247,11 +247,11 @@ impl WsHub {
 
     pub async fn set_theme(&self, theme: &str) {
         for session in self.snapshot().await {
-            if session.has_tool_async("set_setting").await {
+            if session.has_tool_async("manage_settings").await {
                 let _ = session
                     .exec(
-                        "set_setting",
-                        json!({ "key": "theme_mode", "value": theme }),
+                        "manage_settings",
+                        json!({ "action": "set", "key": "theme_mode", "value": theme }),
                         Duration::from_secs(10),
                     )
                     .await;
@@ -984,15 +984,14 @@ async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) {
                 let session = session.clone();
                 let session_id = session.id.clone();
                 let tool_names: Vec<String> = session.tools.lock().await.iter().cloned().collect();
-                // 只有真正的工具箱页面（有 run_js）才算「页面就绪」：
+                // 只有真正的工具箱页面（有 script 工具）才算「页面就绪」：
                 // 沉浸式外壳自己开的那条 WS 也会发 hello，它一触发插件同步就会
                 // 因为「工具箱页面还没打开」白跑一轮。
                 tokio::spawn(async move {
-                    // 主题透传 + 沉浸式外壳还是启动器自己的事；
-                    // 免费模型等业务逻辑改成插件，走 onHello 事件。
+                    // 主题透传 + 沉浸式外壳还是启动器自己的事；插件业务走 onReady 事件。
                     apply_theme(&state, &session).await;
                     // 页面刚起时注入可能因为还在 hydration 而失败，重试几次，
-                    // 否则插件永远不会收到 onHello（它只在注入成功后触发）。
+                    // 否则插件永远不会收到 onReady（它只在注入成功后触发）。
                     let mut injected = false;
                     for attempt in 0..3 {
                         if attempt > 0 {
@@ -1006,24 +1005,28 @@ async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) {
                             break;
                         }
                     }
-                    // 注入成功 = 页面上的 run_js 确实可用，这时候再叫插件干活，
+                    // 注入成功 = 页面上的 script 工具确实可用，这时候再叫插件干活，
                     // 否则插件会因为「工具箱页面还没打开」白跑一轮。
                     if injected {
                         // 页面刚注入完往往还在 hydration / 重新挂载，立即调用可能撞上
                         // 「会话刚要关」的瞬间。先发一次，4 秒后再补一次，插件那侧还有
                         // 自己的重试兜底。
+                        let launcher = launcher_snapshot(&state).await;
                         state.plugins.hello(json!({
                             "session": session_id,
                             "tools": tool_names,
+                            "launcher": launcher,
                         }));
                         let retry_state = state.clone();
                         let retry_id = session.id.clone();
                         let retry_tools = tool_names.clone();
+                        let retry_launcher = launcher;
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_secs(4)).await;
                             retry_state.plugins.hello(json!({
                                 "session": retry_id,
                                 "tools": retry_tools,
+                                "launcher": retry_launcher,
                             }));
                         });
                     }
@@ -1053,7 +1056,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) {
     state.ws.remove(&session.id).await;
     state.log("ws", &format!("会话关闭 {}", session.id));
     // 页面会话真的结束了：插件该收拾浮层了。
-    // 注意只对「有 run_js 的页面会话」派发一次，沉浸式外壳自己那条连接不算。
+    // 注意只对「有 script 工具的页面会话」派发一次，沉浸式外壳自己那条连接不算。
     {
         let mut slot = state.page_session.write().await;
         if slot.as_ref().map(|page| page.id.as_str()) == Some(session.id.as_str()) {
@@ -1065,16 +1068,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) {
     writer.abort();
 }
 
-/// 注入沉浸式外壳。返回是否注入成功——成功后 `run_js` 一定可用，
-/// 插件同步（免费模型）才会被触发。
+/// 注入沉浸式外壳。返回是否注入成功——成功后页面上的 `script` 工具可用，
+/// 插件同步才会被触发。
 async fn inject_shell(state: Arc<ServerState>, session: Arc<WsSession>) -> bool {
-    if !session.has_tool_async("run_js").await {
+    if !session.has_tool_async("script").await {
         return false;
     }
     match session
         .exec(
-            "run_js",
-            json!({ "code": SHELL_INJECT }),
+            "script",
+            json!({ "action": "run", "code": SHELL_INJECT }),
             Duration::from_secs(20),
         )
         .await
@@ -1095,19 +1098,35 @@ async fn inject_shell(state: Arc<ServerState>, session: Arc<WsSession>) -> bool 
     }
 }
 
-/// 免费模型配置的备注名：所有托管配置共用 `OC_FREE`（模型名放在 `model` 字段里），
-/// 前后各带一个零宽字符，用来在工具箱里认出「这是启动器写的配置」。
-/// 主题透传：工具箱的 theme_mode 跟着启动器走。
+/// 给插件的只读启动器快照（onReady.info.launcher）。
+async fn launcher_snapshot(state: &Arc<ServerState>) -> Value {
+    let lang = state.lang().await.tag().to_string();
+    let game_version = state.game.read().await.version.clone();
+    let commit = state.commit.read().await.clone();
+    let build = state.build.read().await.clone();
+    let toolbox_version = if commit.trim().is_empty() {
+        build.trim().to_string()
+    } else {
+        commit.trim().to_string()
+    };
+    json!({
+        "lang": lang,
+        "toolboxVersion": toolbox_version,
+        "gameVersion": game_version,
+    })
+}
+
+/// 主题透传：工具箱的 theme_mode 跟着启动器走（新版工具走 `manage_settings`）。
 async fn apply_theme(state: &Arc<ServerState>, session: &Arc<WsSession>) {
     let theme = state.theme.read().await.clone();
     if theme.is_empty() {
         return;
     }
-    if session.has_tool_async("set_setting").await {
+    if session.has_tool_async("manage_settings").await {
         let _ = session
             .exec(
-                "set_setting",
-                json!({ "key": "theme_mode", "value": theme }),
+                "manage_settings",
+                json!({ "action": "set", "key": "theme_mode", "value": theme }),
                 Duration::from_secs(10),
             )
             .await;
@@ -1313,14 +1332,18 @@ impl ServerBridge {
     }
 }
 
-/// 跑一段页面 JS，拿回 run_js 的 value（exec 给的是 {value, logs}）。
+/// 跑一段页面 JS，拿回 `script` 工具的 value（exec 给的是 {value, logs}）。
 fn run_js_value(
     bridge: &ServerBridge,
     state: &Arc<ServerState>,
     script: &str,
 ) -> Result<Value, String> {
-    let payload = bridge.exec(state, "run_js", json!({ "code": script }))?;
-    Ok(payload.get("value").cloned().unwrap_or(payload))
+    let payload = bridge.exec(
+        state,
+        "script",
+        json!({ "action": "run", "code": script }),
+    )?;
+    Ok(payload.get("value").cloned().unwrap_or(Value::Null))
 }
 
 impl PluginBridge for ServerBridge {
@@ -1343,19 +1366,7 @@ impl PluginBridge for ServerBridge {
         }
     }
 
-    fn run_js(&self, _plugin: &str, code: &str) -> Result<String, String> {
-        let state = self.state()?;
-        let payload = self.exec(&state, "run_js", json!({ "code": code }))?;
-        // exec 给的是 data（{value,logs}），run_js 的真正返回值在 value 里
-        let value = payload.get("value").cloned().unwrap_or(payload);
-        Ok(match value {
-            Value::String(text) => text,
-            Value::Null => "null".to_string(),
-            other => other.to_string(),
-        })
-    }
-
-    /// `Coconut.toolbox.runJs` 用：保留页面返回值的类型（字符串就是字符串，
+    /// `Coconut.page.run` 用：保留页面返回值的类型（字符串就是字符串，
     /// 数字就是数字），不再经过一次无差别字符串化。
     fn run_js_value(&self, _plugin: &str, code: &str) -> Result<Value, String> {
         let state = self.state()?;
@@ -1384,13 +1395,6 @@ impl PluginBridge for ServerBridge {
         window
             .navigate(target)
             .map_err(|error| format!("回到启动器失败：{error}"))
-    }
-
-    fn call_tool(&self, _plugin: &str, tool: &str, args: &str) -> Result<String, String> {
-        let state = self.state()?;
-        let args = serde_json::from_str::<Value>(args).unwrap_or_else(|_| json!({}));
-        let value = self.exec(&state, tool, args)?;
-        Ok(value.to_string())
     }
 
     /// `Coconut.tools.call`：立刻返回，结果通过 `Plugins::tool_result` 送回插件线程。
@@ -1425,7 +1429,7 @@ impl PluginBridge for ServerBridge {
         let state = self.state()?;
         let count = self.servers.raf_subscribe(plugin, on);
         if count == 1 && on {
-            // 页面还没打开时这里会失败：让插件看清错误（它在 onHello 里重试就行），
+            // 页面还没打开时这里会失败：让插件看清错误（它在 onReady 里重试就行），
             // 而不是「订阅成功但永远收不到帧」。
             run_js_value(
                 self,
@@ -1501,7 +1505,7 @@ impl PluginBridge for ServerBridge {
 
     fn ui_overlay(&self, plugin: &str, html: &str, css: &str, script: &str) -> Result<u32, String> {
         let state = self.state()?;
-        // run_js 的 code 是「函数体」：必须自己 return，工具箱才会把值带回来。
+        // script 工具（action=run）的 code 是函数体：必须自己 return，工具箱才会把值带回来。
         let script = format!(
             "return globalThis.__coconutOverlayRegister ? globalThis.__coconutOverlayRegister({}, {}) : 0",
             json!(plugin),
@@ -1556,8 +1560,12 @@ impl PluginBridge for ServerBridge {
             json!(id),
             json!(css)
         );
-        self.exec(&state, "run_js", json!({ "code": script }))
-            .map(|_| ())
+        self.exec(
+            &state,
+            "script",
+            json!({ "action": "run", "code": format!("return {script}") }),
+        )
+        .map(|_| ())
     }
 
     fn launcher_info(&self) -> Result<Value, String> {

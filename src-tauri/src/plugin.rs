@@ -1,92 +1,78 @@
-//! 插件系统：单个 `<名字>.js` 文件 + 头部元数据注释，在启动器进程内用 QuickJS 运行。
-//!
-//! 这个模块现在只负责「插件是什么」：扫描目录、解析头部元数据、读写启用状态。
-//! 真正的 JS 运行时在 `plugin_rt.rs`。
+//! 插件系统 V2：每个插件是 `plugins/<id>/` 目录，清单写在 `manifest.json`，
+//! 入口是包内单文件脚本。本模块只负责「插件是什么」：清单校验、目录扫描、状态落盘；
+//! 真正运行脚本的是 `plugin_rt.rs`。
 
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-/// 插件可以被授予的权限。`network` 不限制域名，`debug` 用来只读订阅原始 WS 帧。
+/// 当前插件清单版本。启动器只加载 `apiVersion: 2` 的包。
+pub const API_VERSION: u32 = 2;
+
+/// 插件可申请的权限。权限由 Rust 侧强制。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum Permission {
-    /// Coconut.runJs：在工具箱页面里执行 JS
-    Dom,
-    /// Coconut.callTool：调用工具箱的 WS 工具
+    /// Coconut.page.run / 浮层 script / 浮层显隐 / CSS 注入
+    Page,
+    /// Coconut.tools.call / Coconut.toolbox.exit
     Toolbox,
-    /// Coconut.fetch：走启动器发 HTTP
+    /// Coconut.net.fetch / Coconut.net.webSocket
     Network,
-    /// Coconut.storage：插件私有 KV
+    /// Coconut.storage
     Storage,
-    /// Coconut.ui：浮层 / 注入 CSS
+    /// Coconut.ui（浮层 / CSS / rAF）
     Ui,
-    /// Coconut.http：在插件线程外开本地 HTTP / WebSocket 服务
+    /// Coconut.http.createServer
     Server,
-    /// 只读订阅原始 WS 帧（开发者用）
-    Debug,
+    /// 原始 WS 帧（onEvent 的 frame 事件）
+    Events,
 }
 
 impl Permission {
-    /// 全部权限，按声明顺序。`@permissions all` 一次拿到（内置调试终端用）。
     pub const ALL: &[Permission] = &[
-        Permission::Dom,
+        Permission::Page,
         Permission::Toolbox,
         Permission::Network,
         Permission::Storage,
         Permission::Ui,
         Permission::Server,
-        Permission::Debug,
+        Permission::Events,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Permission::Dom => "dom",
+            Permission::Page => "page",
             Permission::Toolbox => "toolbox",
             Permission::Network => "network",
             Permission::Storage => "storage",
             Permission::Ui => "ui",
             Permission::Server => "server",
-            Permission::Debug => "debug",
+            Permission::Events => "events",
         }
     }
 
     pub fn parse(value: &str) -> Option<Permission> {
         Some(match value.trim().to_ascii_lowercase().as_str() {
-            "dom" => Permission::Dom,
-            "toolbox" | "tool" => Permission::Toolbox,
-            "network" | "net" | "fetch" => Permission::Network,
+            "page" => Permission::Page,
+            "toolbox" => Permission::Toolbox,
+            "network" => Permission::Network,
             "storage" => Permission::Storage,
             "ui" => Permission::Ui,
-            "server" | "http" => Permission::Server,
-            "debug" => Permission::Debug,
+            "server" => Permission::Server,
+            "events" => Permission::Events,
             _ => return None,
         })
     }
 }
 
-/// 插件想怎么露脸：`none` 只写 DOM，`overlay` 用启动器提供的浮层容器。
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Mount {
-    #[default]
-    None,
-    Overlay,
-}
-
-impl Mount {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Mount::None => "none",
-            Mount::Overlay => "overlay",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PluginMeta {
     pub name: String,
     pub version: String,
     pub description: String,
+    pub author: String,
+    pub api_version: u32,
+    pub entry: String,
     pub permissions: Vec<Permission>,
-    pub mount: Mount,
 }
 
 impl PluginMeta {
@@ -95,127 +81,179 @@ impl PluginMeta {
     }
 }
 
-/// 一个插件文件。内置插件没有路径（源码编进 exe）。
+/// 一个已加载的插件包。
 #[derive(Clone, Debug)]
 pub struct Plugin {
-    /// 文件名（不含 `.js`），同时作为插件 id
+    /// 目录名，同时是插件 id
     pub id: String,
+    /// 插件包目录
     pub path: Option<PathBuf>,
     pub source: String,
     pub meta: PluginMeta,
     pub builtin: bool,
 }
 
-/// 解析 `// @key value` 形式的头部元数据。
-///
-/// 只认文件开头到第一段代码之前的注释块，避免正文里的注释被误读。
-pub fn parse_meta(source: &str, fallback_name: &str) -> PluginMeta {
-    let mut meta = PluginMeta {
-        name: fallback_name.to_string(),
-        ..Default::default()
+#[derive(Debug, Deserialize)]
+struct ManifestFile {
+    #[serde(rename = "apiVersion")]
+    api_version: Option<u32>,
+    id: Option<String>,
+    name: Option<String>,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    author: String,
+    entry: Option<String>,
+    #[serde(default)]
+    permissions: Vec<String>,
+}
+
+fn default_entry() -> String {
+    "index.js".to_string()
+}
+
+fn valid_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return false;
     };
+    if id.len() > 64 || !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn safe_entry(entry: &str) -> bool {
+    let path = Path::new(entry);
+    !entry.trim().is_empty()
+        && !path.is_absolute()
+        && !path.components().any(|part| {
+            matches!(
+                part,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+}
+
+/// 从磁盘加载一个插件包目录。
+pub fn load_plugin(dir: &Path) -> Result<Plugin, String> {
+    let id = dir
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !valid_id(&id) {
+        return Err(format!("插件目录名不合法：{id}"));
+    }
+    let manifest_path = dir.join("manifest.json");
+    let manifest_text = std::fs::read_to_string(&manifest_path)
+        .map_err(|error| format!("读取插件清单 {} 失败：{error}", manifest_path.display()))?;
+    let manifest_text = manifest_text.trim_start_matches('\u{feff}');
+    let manifest: ManifestFile = serde_json::from_str(manifest_text)
+        .map_err(|error| format!("插件清单 JSON 无效：{error}"))?;
+
+    let api_version = manifest.api_version.unwrap_or(0);
+    if api_version != API_VERSION {
+        return Err(format!(
+            "插件清单 apiVersion 必须为 {API_VERSION}（实际 {api_version}）"
+        ));
+    }
+    if let Some(declared) = manifest.id.as_deref() {
+        if declared != id {
+            return Err(format!("插件清单 id（{declared}）与目录名（{id}）不一致"));
+        }
+    }
+    let name = manifest
+        .name
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return Err("插件清单缺少 name".to_string());
+    }
+
+    let entry = manifest.entry.unwrap_or_else(default_entry);
+    if !safe_entry(&entry) {
+        return Err(format!("插件入口路径不合法：{entry}"));
+    }
+    let entry_path = dir.join(&entry);
+    let source = std::fs::read_to_string(&entry_path)
+        .map_err(|error| format!("读取插件入口 {} 失败：{error}", entry_path.display()))?;
+    let source = source.trim_start_matches('\u{feff}').to_string();
+    if source.trim().is_empty() {
+        return Err("插件入口是空的".to_string());
+    }
+
     let mut permissions: Vec<Permission> = Vec::new();
-    for raw in source.lines().take(40) {
-        let line = raw.trim();
-        if line.is_empty() {
+    for raw in &manifest.permissions {
+        let item = raw.trim();
+        if item.is_empty() {
             continue;
         }
-        if !line.starts_with("//") {
-            break;
-        }
-        let body = line.trim_start_matches('/').trim();
-        let Some(rest) = body.strip_prefix('@') else {
+        if item.eq_ignore_ascii_case("all") {
+            for permission in Permission::ALL {
+                if !permissions.contains(permission) {
+                    permissions.push(*permission);
+                }
+            }
             continue;
+        }
+        let Some(permission) = Permission::parse(item) else {
+            return Err(format!("未知权限：{item}"));
         };
-        let (key, value) = match rest.split_once(char::is_whitespace) {
-            Some((key, value)) => (key, value.trim()),
-            None => (rest.trim(), ""),
-        };
-        match key.to_ascii_lowercase().as_str() {
-            "name" => meta.name = value.to_string(),
-            "version" => meta.version = value.to_string(),
-            "description" => meta.description = value.to_string(),
-            "mount" => {
-                meta.mount = match value.to_ascii_lowercase().as_str() {
-                    "overlay" => Mount::Overlay,
-                    _ => Mount::None,
-                }
-            }
-            "permissions" | "permission" => {
-                for item in value.split([',', ' ', '|']) {
-                    let item = item.trim();
-                    if item.is_empty() {
-                        continue;
-                    }
-                    // `all` 是特殊值：一次展开成全部权限（内置调试终端用）。
-                    if item.eq_ignore_ascii_case("all") {
-                        for permission in Permission::ALL {
-                            if !permissions.contains(permission) {
-                                permissions.push(*permission);
-                            }
-                        }
-                        continue;
-                    }
-                    if let Some(permission) = Permission::parse(item) {
-                        if !permissions.contains(&permission) {
-                            permissions.push(permission);
-                        }
-                    }
-                }
-            }
-            _ => {}
+        if !permissions.contains(&permission) {
+            permissions.push(permission);
         }
     }
     permissions.sort();
-    meta.permissions = permissions;
-    meta
-}
 
-/// 从磁盘加载一个插件文件。
-pub fn load_plugin(path: &Path) -> Result<Plugin, String> {
-    let source = std::fs::read_to_string(path)
-        .map_err(|error| format!("读取插件 {} 失败：{error}", path.display()))?;
-    // 记事本 / Windows PowerShell 写的 UTF-8 带 BOM：会顶掉第一行注释，
-    // 让 @name 之类元数据整段失效，这里直接剥掉。
-    let source = source.trim_start_matches('\u{feff}').to_string();
-    let id = path
-        .file_stem()
-        .map(|value| value.to_string_lossy().to_string())
-        .unwrap_or_default();
-    if id.is_empty() {
-        return Err("插件文件名不能为空".into());
-    }
-    let meta = parse_meta(&source, &id);
+    let meta = PluginMeta {
+        name,
+        version: if manifest.version.trim().is_empty() {
+            "0.0.0".to_string()
+        } else {
+            manifest.version.trim().to_string()
+        },
+        description: manifest.description,
+        author: manifest.author,
+        api_version,
+        entry,
+        permissions,
+    };
+
     Ok(Plugin {
         id,
-        path: Some(path.to_path_buf()),
+        path: Some(dir.to_path_buf()),
         source,
         meta,
         builtin: false,
     })
 }
 
-/// 扫描插件目录里的 `*.js`（按文件名排序，跳过以 `_` 开头的模板文件）。
+/// 扫描插件目录里的子目录（跳过隐藏目录、`_` 开头的模板、storage / logs）。
 pub fn scan_plugins(dir: &Path) -> Vec<Plugin> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut files: Vec<PathBuf> = entries
+    let mut dirs: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.extension().map(|ext| ext == "js").unwrap_or(false))
+        .filter(|path| path.is_dir())
         .filter(|path| {
-            !path
-                .file_name()
-                .map(|name| name.to_string_lossy().starts_with('_'))
+            path.file_name()
+                .map(|name| {
+                    let name = name.to_string_lossy();
+                    !name.starts_with('.')
+                        && !name.starts_with('_')
+                        && name != "storage"
+                        && name != "logs"
+                })
                 .unwrap_or(false)
         })
         .collect();
-    files.sort();
-    files
-        .iter()
-        .filter_map(|path| load_plugin(path).ok())
-        .collect()
+    dirs.sort();
+    dirs.iter().filter_map(|path| load_plugin(path).ok()).collect()
 }
 
 /// 每个插件的启用状态 / 连续错误数，落在 `plugins/state.json`。
@@ -228,8 +266,7 @@ pub struct PluginState {
     pub errors: u32,
     #[serde(default)]
     pub last_error: String,
-    /// 手动「伪删除」标记：内置插件没有文件可删，把 state.json 里这个字段改成 true
-    /// 就会从插件列表里消失（改回来就恢复）。启动器里没有对应的 UI。
+    /// 手动「伪删除」标记：把 state.json 里这个字段改成 true 就会从插件列表里消失。
     #[serde(default)]
     pub removed: bool,
 }
@@ -287,8 +324,10 @@ pub struct PluginInfo {
     pub name: String,
     pub version: String,
     pub description: String,
+    pub author: String,
+    pub api_version: u32,
+    pub entry: String,
     pub permissions: Vec<String>,
-    pub mount: String,
     pub builtin: bool,
     pub enabled: bool,
     pub errors: u32,
@@ -302,15 +341,16 @@ impl PluginInfo {
             id: plugin.id.clone(),
             name: plugin.meta.name.clone(),
             version: plugin.meta.version.clone(),
-
             description: plugin.meta.description.clone(),
+            author: plugin.meta.author.clone(),
+            api_version: plugin.meta.api_version,
+            entry: plugin.meta.entry.clone(),
             permissions: plugin
                 .meta
                 .permissions
                 .iter()
                 .map(|permission| permission.as_str().to_string())
                 .collect(),
-            mount: plugin.meta.mount.as_str().to_string(),
             builtin: plugin.builtin,
             enabled: state.enabled,
             errors: state.errors,
@@ -328,53 +368,9 @@ impl PluginInfo {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_header_metadata() {
-        let source = r#"
-// @name        护眼滤镜
-// @version     1.2.0
-// @description 给工具箱加一层暖色滤镜
-// @permissions dom, ui
-// @mount       overlay
-const x = 1
-"#;
-        let meta = parse_meta(source, "fallback");
-        assert_eq!(meta.name, "护眼滤镜");
-        assert_eq!(meta.version, "1.2.0");
-        assert_eq!(meta.mount, Mount::Overlay);
-        assert!(meta.has(Permission::Dom));
-        assert!(meta.has(Permission::Ui));
-        assert!(!meta.has(Permission::Network));
-        assert_eq!(meta.permissions, vec![Permission::Dom, Permission::Ui]);
-    }
-
-    #[test]
-    fn stops_at_first_code_line() {
-        let source = "// @name A\nconst code = 1\n// @name B\n";
-        assert_eq!(parse_meta(source, "x").name, "A");
-    }
-
-    #[test]
-    fn unknown_permissions_are_ignored_and_mount_defaults_to_none() {
-        let meta = parse_meta("// @permissions dom, telepathy\n", "p");
-        assert_eq!(meta.permissions, vec![Permission::Dom]);
-        assert_eq!(meta.mount, Mount::None);
-        assert_eq!(meta.name, "p");
-    }
-
-    #[test]
-    fn all_expands_to_every_permission() {
-        let meta = parse_meta("// @permissions all\n", "p");
-        assert_eq!(meta.permissions, Permission::ALL.to_vec());
-        // 混写也应该去重并拿到全部
-        let mixed = parse_meta("// @permissions all, dom, network\n", "p");
-        assert_eq!(mixed.permissions, Permission::ALL.to_vec());
-    }
-
-    #[test]
-    fn scan_skips_templates_and_sorts() {
+    fn temp_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "coconut-plugins-{}-{}",
+            "coconut-plugin-{name}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -382,14 +378,136 @@ const x = 1
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).expect("mkdir");
-        std::fs::write(root.join("b.js"), "// @name B\n").expect("write");
-        std::fs::write(root.join("a.js"), "// @name A\n").expect("write");
-        std::fs::write(root.join("_template.js"), "// @name T\n").expect("write");
-        std::fs::write(root.join("notes.txt"), "x").expect("write");
+        root
+    }
+
+    fn write_package(root: &Path, id: &str, manifest: &str, source: &str) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).expect("mkdir package");
+        std::fs::write(dir.join("manifest.json"), manifest).expect("write manifest");
+        std::fs::write(dir.join("index.js"), source).expect("write entry");
+    }
+
+    #[test]
+    fn loads_manifest_v2_and_permissions() {
+        let root = temp_root("manifest");
+        write_package(
+            &root,
+            "eye-care",
+            r#"{
+                "apiVersion": 2,
+                "id": "eye-care",
+                "name": "护眼滤镜",
+                "version": "1.2.0",
+                "description": "暖色滤镜",
+                "author": "测试",
+                "entry": "index.js",
+                "permissions": ["toolbox", "page", "ui"]
+            }"#,
+            "Coconut.define({ onStart() {} })",
+        );
+        let plugin = load_plugin(&root.join("eye-care")).expect("load");
+        assert_eq!(plugin.id, "eye-care");
+        assert_eq!(plugin.meta.name, "护眼滤镜");
+        assert_eq!(plugin.meta.version, "1.2.0");
+        assert_eq!(plugin.meta.author, "测试");
+        assert_eq!(plugin.meta.api_version, 2);
+        assert_eq!(plugin.meta.entry, "index.js");
+        assert!(plugin.meta.has(Permission::Page));
+        assert!(plugin.meta.has(Permission::Toolbox));
+        assert!(plugin.meta.has(Permission::Ui));
+        assert!(!plugin.meta.has(Permission::Network));
+        assert_eq!(
+            plugin.meta.permissions,
+            vec![Permission::Page, Permission::Toolbox, Permission::Ui]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_expands_to_every_permission() {
+        let root = temp_root("all");
+        write_package(
+            &root,
+            "p",
+            r#"{ "apiVersion": 2, "name": "P", "permissions": ["all", "page"] }"#,
+            "1;",
+        );
+        let plugin = load_plugin(&root.join("p")).expect("load");
+        assert_eq!(plugin.meta.permissions, Permission::ALL.to_vec());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_old_shape_and_bad_manifests() {
+        let root = temp_root("reject");
+        write_package(
+            &root,
+            "old",
+            r#"{ "apiVersion": 1, "name": "Old" }"#,
+            "1;",
+        );
+        assert!(load_plugin(&root.join("old")).is_err());
+
+        write_package(
+            &root,
+            "mismatch",
+            r#"{ "apiVersion": 2, "id": "other", "name": "M" }"#,
+            "1;",
+        );
+        assert!(load_plugin(&root.join("mismatch")).is_err());
+
+        write_package(
+            &root,
+            "unknown",
+            r#"{ "apiVersion": 2, "name": "U", "permissions": ["dom"] }"#,
+            "1;",
+        );
+        assert!(load_plugin(&root.join("unknown")).is_err());
+
+        let escape = root.join("escape");
+        std::fs::create_dir_all(&escape).unwrap();
+        std::fs::write(
+            escape.join("manifest.json"),
+            r#"{ "apiVersion": 2, "name": "E", "entry": "../x.js" }"#,
+        )
+        .unwrap();
+        assert!(load_plugin(&escape).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_reads_package_dirs_only_and_sorts() {
+        let root = temp_root("scan");
+        write_package(&root, "b", r#"{ "apiVersion": 2, "name": "B" }"#, "1;");
+        write_package(&root, "a", r#"{ "apiVersion": 2, "name": "A" }"#, "1;");
+        write_package(
+            &root,
+            "_template",
+            r#"{ "apiVersion": 2, "name": "T" }"#,
+            "1;",
+        );
+        std::fs::create_dir_all(root.join("storage")).unwrap();
+        std::fs::write(root.join("legacy.js"), "// @name Legacy\n").unwrap();
         let plugins = scan_plugins(&root);
         assert_eq!(plugins.len(), 2);
         assert_eq!(plugins[0].id, "a");
         assert_eq!(plugins[1].meta.name, "B");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn states_roundtrip() {
+        let root = temp_root("state");
+        let path = root.join("state.json");
+        let mut states = PluginStates::default();
+        states.get_mut("free-models").enabled = false;
+        states.get_mut("free-models").errors = 2;
+        states.save(&path).expect("save");
+        let loaded = PluginStates::load(&path);
+        assert!(!loaded.state("free-models").enabled);
+        assert_eq!(loaded.state("free-models").errors, 2);
+        assert!(loaded.state("missing").enabled);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -422,28 +540,5 @@ const x = 1
             assert_eq!(out, "ok");
         });
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn states_roundtrip() {
-        let root = std::env::temp_dir().join(format!(
-            "coconut-pstate-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).expect("mkdir");
-        let path = root.join("state.json");
-        let mut states = PluginStates::default();
-        states.get_mut("free-models").enabled = false;
-        states.get_mut("free-models").errors = 2;
-        states.save(&path).expect("save");
-        let loaded = PluginStates::load(&path);
-        assert!(!loaded.state("free-models").enabled);
-        assert_eq!(loaded.state("free-models").errors, 2);
-        assert!(loaded.state("missing").enabled);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

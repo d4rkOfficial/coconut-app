@@ -282,6 +282,7 @@ function pluginMatchesQuery(plugin) {
     plugin.name,
     plugin.id,
     plugin.description,
+    plugin.author,
     plugin.path,
     ...(plugin.permissions || []),
   ]
@@ -343,7 +344,7 @@ function pluginPermChips(permissions) {
   return (permissions || [])
     .map(
       (perm) =>
-        `<span class="plugin-perm${perm === 'debug' ? ' debug' : ''}">${escapeHtml(perm)}</span>`,
+        `<span class="plugin-perm${perm === 'events' ? ' events' : ''}">${escapeHtml(perm)}</span>`,
     )
     .join('');
 }
@@ -352,9 +353,6 @@ function pluginRowHtml(plugin) {
   const badges = [
     plugin.builtin
       ? `<span class="plugin-badge builtin">${escapeHtml(t('plugins.builtin'))}</span>`
-      : '',
-    plugin.mount === 'overlay'
-      ? `<span class="plugin-badge">${escapeHtml(t('plugins.mountOverlay'))}</span>`
       : '',
     plugin.errors > 0
       ? `<span class="plugin-badge error">${escapeHtml(
@@ -391,6 +389,7 @@ function pluginRowHtml(plugin) {
         <div class="plugin-meta">
           ${pluginPermChips(plugin.permissions)}
           <span class="plugin-id">${escapeHtml(plugin.id)}</span>
+          ${plugin.author ? `<span class="plugin-id">${escapeHtml(plugin.author)}</span>` : ''}
         </div>
         ${error}
       </div>
@@ -591,25 +590,13 @@ async function openPlugins() {
   }, 10000);
 }
 
-// ── 安装插件（本地文件 / 远程链接 / 拖拽）──
+// ── 安装插件（插件包文件夹 / 拖拽）──
 let installing = false;
 
 function toggleInstallDrawer(force) {
   const dialog = $('install-dialog');
   const next = typeof force === 'boolean' ? force : dialog.hidden;
   dialog.hidden = !next;
-  if (next) {
-    // 默认回到"本地文件"tab
-    switchInstallTab('file');
-  }
-}
-
-function switchInstallTab(which) {
-  for (const btn of document.querySelectorAll('#addtabs button')) {
-    btn.classList.toggle('on', btn.dataset.tab === which);
-  }
-  $('addview-file').hidden = which !== 'file';
-  $('addview-url').hidden = which !== 'url';
 }
 
 function closeInstall() {
@@ -623,7 +610,7 @@ async function installPaths(paths) {
   let installed = 0;
   try {
     for (const path of paths) {
-      const info = await invoke('plugins_install_file', { path });
+      const info = await invoke('plugins_install_dir', { path });
       installed += 1;
       setStatus(
         t('plugins.installOk', { name: info.name || info.id, version: info.version || '0.0.0' }),
@@ -640,58 +627,24 @@ async function installPaths(paths) {
   }
 }
 
-async function pickAndInstallFile() {
+async function pickAndInstallDir() {
   try {
     const selected = await invoke('plugin:dialog|open', {
       options: {
+        directory: true,
         multiple: true,
         title: t('plugins.installFile'),
-        filters: [{ name: 'JavaScript', extensions: ['js'] }],
       },
     });
     if (!selected) return;
     const paths = Array.isArray(selected) ? selected : [selected];
-    await installPaths(paths.filter((path) => /\.js$/i.test(String(path || ''))));
+    await installPaths(paths);
   } catch (error) {
     setStatus(t('plugins.installFailed', { detail: error?.message || error }), 'error', true);
   }
 }
 
-async function installFromUrl() {
-  if (installing) return;
-  const input = $('plugins-url');
-  const url = String(input?.value || '').trim();
-  if (!url) {
-    input?.focus();
-    return;
-  }
-  installing = true;
-  const button = $('plugins-url-go');
-  const original = button.textContent;
-  button.disabled = true;
-  input.disabled = true;
-  button.textContent = t('plugins.installBusy');
-  try {
-    const info = await invoke('plugins_install_url', { url });
-    setStatus(
-      t('plugins.installOk', { name: info.name || info.id, version: info.version || '0.0.0' }),
-      'ready',
-      true,
-    );
-    input.value = '';
-    await loadPlugins();
-  } catch (error) {
-    setStatus(t('plugins.installFailed', { detail: error?.message || error }), 'error', true);
-  } finally {
-    installing = false;
-    button.disabled = false;
-    input.disabled = false;
-    button.textContent = original;
-    input.focus();
-  }
-}
-
-/** WebView 拖拽 .js 文件进弹窗直接安装（工具箱页面打开时没有启动器弹窗，自动忽略）。 */
+/** WebView 拖拽插件包文件夹进弹窗直接安装（工具箱页面打开时没有启动器弹窗，自动忽略）。 */
 function initPluginDrop() {
   try {
     const webview = window.__TAURI__?.webview?.getCurrentWebview?.();
@@ -709,7 +662,7 @@ function initPluginDrop() {
       if (active === installDialog) installDialog.dataset.drag = 'false';
       else pluginsDialog.dataset.drag = 'false';
       if (payload.type !== 'drop') return;
-      const paths = (payload.paths || []).filter((path) => /\.js$/i.test(String(path || '')));
+      const paths = payload.paths || [];
       if (!paths.length) {
         setStatus(t('plugins.installInvalid'), 'error', true);
         return;
@@ -717,7 +670,7 @@ function initPluginDrop() {
       installPaths(paths).then(() => closeInstall());
     });
   } catch (error) {
-    // 老运行时没有 drag-drop API：拖拽不可用，文件 / 链接安装不受影响。
+    // 老运行时没有 drag-drop API：拖拽不可用，文件夹选择不受影响。
   }
 }
 
@@ -749,28 +702,10 @@ function initPlugins() {
   $('install-dialog').addEventListener('click', (event) => {
     if (event.target === $('install-dialog')) closeInstall();
   });
-  for (const tab of document.querySelectorAll('#addtabs button')) {
-    tab.addEventListener('click', () => switchInstallTab(tab.dataset.tab));
-  }
-  // 本地文件选择：走 Tauri 系统对话框（与拖拽一致，兼容性最好）
-  const fileInput = $('install-file-input');
+  // 插件包文件夹选择：走 Tauri 系统目录对话框（与拖拽一致，兼容性最好）
   const dropzone = $('install-dropzone');
   dropzone.addEventListener('click', () => {
-    pickAndInstallFile().then(() => closeInstall());
-  });
-  // <input> 仅作为无 Tauri 环境（预览）时的兜底
-  fileInput.addEventListener('change', () => {
-    const names = Array.from(fileInput.files || []).map((f) => f.name).filter((n) => /\.js$/i.test(n));
-    if (names.length) {
-      setStatus(t('plugins.installOk', { name: names.join(', '), version: '—' }), 'ready', true);
-      closeInstall();
-    }
-    fileInput.value = '';
-  });
-  // 远程链接安装
-  $('plugins-url-go').addEventListener('click', installFromUrl);
-  $('plugins-url').addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') installFromUrl();
+    pickAndInstallDir().then(() => closeInstall());
   });
 
   // ESC：优先关添加插件弹窗，其次关插件弹窗

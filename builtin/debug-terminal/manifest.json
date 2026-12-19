@@ -1,0 +1,10 @@
+{
+  "apiVersion": 2,
+  "id": "debug-terminal",
+  "name": "调试终端",
+  "version": "3.0.0",
+  "description": "可读写调试终端：插件层 / 页面层 JS、console 输出、括号感知回车",
+  "author": "椰果工具箱",
+  "entry": "index.js",
+  "permissions": ["all"]
+}

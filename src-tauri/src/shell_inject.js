@@ -1,13 +1,12 @@
 /*
- * 由启动器通过 WS 调用 run_js 注入到工具箱页面。
+ * 由启动器通过 WS 调用新版 `script` 工具（action=run 的真 window 路径）注入到工具箱页面。
  *
  * 目标：
  *   - sidebar 沉浸（窗口无系统标题栏，页面直接顶到边缘）；
  *   - welcome 页顶部留出与「活动工程顶部工具栏」等高的 padding，该区域可拖动窗口；
- *   - 移除活动工程顶部工具栏里的「WS 远程接管 / 使用帮助」按钮；
+ *   - 移除活动工程顶部工具栏里的「WS 远程接管」按钮；
  *   - 拖动区右侧：缩放 -/+、搜索、下载、最小化、缩放、关闭，图标与下方背景反色。
  *
- * 注意：run_js 的 windowRun 用 new Function 在页面上下文执行，能拿到 DOM。
  * 这里必须幂等：SPA 重渲染 / 二次注入都不能重复挂载。
  */
 (() => {
@@ -151,8 +150,7 @@
   style.id = "coconut-shell-style";
   style.textContent = [
     ":root{--coconut-titlebar-h:" + DEFAULT_H + "px;}",
-    // 工具栏上这两个按钮由启动器接管（WS 由启动器常驻，帮助改由沉浸式外壳承担）
-    'button[title^="WS 远程接管"],button[title="使用帮助"]{display:none !important;}',
+    "button[title='WS 远程接管']{display:none !important;}",
     // 没有活动工程时（welcome 页）给内容顶部留出拖动条的高度
     'body:not(:has([data-sf="toolbar"])) [data-sf="content"] > div:first-child{padding-top:calc(var(--coconut-titlebar-h) + 1.75rem) !important;}',
     "#coconut-window-controls{position:fixed;top:0;right:6px;height:var(--coconut-titlebar-h);display:flex;align-items:center;gap:1px;",
@@ -279,7 +277,7 @@
   };
 
   // —— 强制开启「WS 远程接管」——
-  // 启动器靠它下发 run_js / 工具调用，关掉就等于把启动器的手砍了。
+  // 启动器靠它下发 script / 工具调用，关掉就等于把启动器的手砍了。
   // 做法：把持久化开关写成 1（刷新后自动重连），并盯着它，
   // 一旦被改成 0 就改回来 + 重新挂 #websocket= hash（工具箱监听 hashchange 会重连）。
   const WS_FLAG = "wuwa-afyg:ws-prefs:enabled";
@@ -317,14 +315,13 @@
   const WS_PANEL_TITLE = "WS 远程接管";
   const normalizeText = (text) => (text || "").replace(/\s+/g, " ").trim();
   const hideWsPanel = () => {
-    // 设置 → 连接配置 里那一整块（标题 + 开关 + 地址 + 状态）是
-    // `<div class="border-t pt-5">`；用「以标题开头 + 文本不长」两个条件兜住，
-    // 既不怕 Svelte 改类名，也不会误伤整个设置弹窗。
-    for (const node of document.querySelectorAll('div[class*="border-t"]')) {
+    // 设置 → 连接配置 里 WS 远程接管是一块独立的 <section>（标题 + 开关 + 地址 + 状态）；
+    // 用「以标题开头 + 文本不长」兜住，不依赖 Svelte 类名，也不会误伤整个设置弹窗。
+    for (const node of document.querySelectorAll("section")) {
       if (node.dataset.coconutWsHidden === "1") continue;
       const text = normalizeText(node.textContent);
       if (!text.startsWith(WS_PANEL_TITLE)) continue;
-      if (text.length > 800) continue;
+      if (text.length > 1200) continue;
       node.dataset.coconutWsHidden = "1";
       node.style.display = "none";
     }
@@ -475,7 +472,7 @@
   // 浮层 html 是「数据」，由引擎净化后再插进页面：
   // 去掉 <script>/<iframe>/<object>/<embed>/<base>/<link>/<meta>、所有 on* 事件属性、
   // 注释节点，以及 javascript: / data:text/html 这类 URL。
-  // 插件要在页面里执行代码必须走 overlay 的 script 字段（需要 dom 权限）。
+  // 插件要在页面里执行代码必须走 overlay 的 script 字段（需要 page 权限）。
   const DROP_TAGS = {
     script: 1,
     iframe: 1,

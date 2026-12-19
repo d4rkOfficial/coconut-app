@@ -1,9 +1,8 @@
 //! 插件运行时：每个启用的插件跑在**自己的线程**上（QuickJS 不是线程安全的）。
 //!
 //! 关键设计：
-//! - 宿主能力（runJs / callTool / fetch / storage）在 JS 里是**同步函数**，内部由插件线程
-//!   阻塞等待 tokio 完成；所以插件可以照常写 `await Coconut.callTool(...)`，
-//!   `await` 一个非 Promise 值只会多走一次微任务。
+//! - 宿主能力（page.run / fetch / storage）在 JS 里是**同步函数**，内部由插件线程
+//!   阻塞等待 tokio 完成；工具调用走异步的 `Coconut.tools.call(...)`。
 //! - 钩子可以是 `async function`：调用后由 JS 侧 `.then()` 打完成标记，Rust 泵微任务
 //!   （`execute_pending_job`）直到完成 / 没有可跑的任务 / 超时。
 //! - 超时靠 QuickJS 的中断回调：跑之前把 deadline 写进原子量，引擎定期回调检查。
@@ -39,13 +38,8 @@ pub trait PluginBridge: Send + Sync {
     fn console_write(&self, _plugin: &str, _level: &str, _message: &str) {}
     /// console.clear()：清空调试终端。
     fn console_clear(&self) {}
-    fn run_js(&self, plugin: &str, code: &str) -> Result<String, String>;
-    /// 同 `run_js`，但把页面返回值原样带回来（不预先字符串化），
-    /// `Coconut.toolbox.runJs` 用它拿真正的 JS 值。
-    fn run_js_value(&self, plugin: &str, code: &str) -> Result<Value, String> {
-        self.run_js(plugin, code)
-            .map(|text| serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)))
-    }
+    /// 在工具箱页面执行 JS，返回页面侧的真实值（`Coconut.page.run` 用）。
+    fn run_js_value(&self, plugin: &str, code: &str) -> Result<Value, String>;
     /// 关掉工具箱页面，回到启动器首页。
     fn toolbox_exit(&self, _plugin: &str) -> Result<(), String> {
         Err("当前宿主不支持回到启动器".into())
@@ -71,7 +65,6 @@ pub trait PluginBridge: Send + Sync {
     }
     /// 页面送来一帧：分发给订阅了 rAF 的插件。
     fn raf_tick(&self, _ts: f64) {}
-    fn call_tool(&self, plugin: &str, tool: &str, args: &str) -> Result<String, String>;
     fn fetch(&self, plugin: &str, url: &str, opts: &str) -> Result<String, String>;
     /// 注册一个浮层，返回引擎分配的浮层 id（失败时返回错误文本）
     fn ui_overlay(&self, plugin: &str, html: &str, css: &str, script: &str) -> Result<u32, String>;
@@ -277,7 +270,10 @@ fn worker_main(
         "id": plugin.id,
         "name": plugin.meta.name,
         "version": plugin.meta.version,
-        "mount": plugin.meta.mount.as_str(),
+        "description": plugin.meta.description,
+        "author": plugin.meta.author,
+        "apiVersion": plugin.meta.api_version,
+        "entry": plugin.meta.entry,
         "permissions": plugin.meta.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
     })
     .to_string();
@@ -327,7 +323,7 @@ fn worker_main(
             timeout,
             "onStart",
             &Value::Null,
-            "",
+            "start",
             Some(&rx),
             &mut deferred,
         ),
@@ -347,7 +343,7 @@ fn worker_main(
                         timeout,
                         "onStop",
                         &Value::Null,
-                        "",
+                        "stop",
                         Some(&rx),
                         &mut deferred,
                     );
@@ -363,8 +359,8 @@ fn worker_main(
                 settle_tool_result(&context, payload);
             } else {
                 let (name, arg, event_type) = match &job {
-                    Job::Hello(info) => ("onHello", info.clone(), String::new()),
-                    Job::Bye(info) => ("onBye", info.clone(), String::new()),
+                    Job::Hello(info) => ("onReady", info.clone(), "ready".to_string()),
+                    Job::Bye(info) => ("onBye", info.clone(), "bye".to_string()),
                     Job::Event(event) => {
                         // 事件名由 payload 的 type 字段决定（debug 帧 → 'frame'）；
                         // 没有 type 的旧事件仍落到 'event'。
@@ -375,7 +371,7 @@ fn worker_main(
                             .to_string();
                         ("onEvent", event.clone(), kind)
                     }
-                    Job::Stop => ("onStop", Value::Null, String::new()),
+                    Job::Stop => ("onStop", Value::Null, "stop".to_string()),
                     Job::ToolResult(_) => unreachable!(),
                 };
                 stop = name == "onStop";
@@ -466,24 +462,7 @@ fn install_api(
             };
         }
 
-        // runJs
-        {
-            let bridge = bridge.clone();
-            let id = plugin_id.to_string();
-            let perms = permissions.to_vec();
-            coconut.set(
-                "runJs",
-                Function::new(ctx.clone(), move |code: String| -> String {
-                    need!(perms, Permission::Dom, "dom");
-                    match bridge.run_js(&id, &code) {
-                        Ok(value) => ok_envelope(json!(value)),
-                        Err(error) => error_envelope(&error),
-                    }
-                })?,
-            )?;
-        }
-
-        // runJsValue：同 runJs，但返回页面侧的真实值（Coconut.toolbox.runJs 用）
+        // runJsValue：Coconut.page.run 的底层，返回页面侧的真实值
         {
             let bridge = bridge.clone();
             let id = plugin_id.to_string();
@@ -491,7 +470,7 @@ fn install_api(
             coconut.set(
                 "runJsValue",
                 Function::new(ctx.clone(), move |code: String| -> String {
-                    need!(perms, Permission::Dom, "dom");
+                    need!(perms, Permission::Page, "page");
                     match bridge.run_js_value(&id, &code) {
                         Ok(value) => ok_envelope(value),
                         Err(error) => error_envelope(&error),
@@ -568,24 +547,6 @@ fn install_api(
                 })?,
             )?;
         }
-        {
-            let bridge = bridge.clone();
-            let id = plugin_id.to_string();
-            let perms = permissions.to_vec();
-            coconut.set(
-                "callTool",
-                Function::new(ctx.clone(), move |tool: String, args: String| -> String {
-                    need!(perms, Permission::Toolbox, "toolbox");
-                    match bridge.call_tool(&id, &tool, &args) {
-                        Ok(value) => {
-                            ok_envelope(serde_json::from_str(&value).unwrap_or(Value::Null))
-                        }
-                        Err(error) => error_envelope(&error),
-                    }
-                })?,
-            )?;
-        }
-
         // fetch
         {
             let bridge = bridge.clone();
@@ -877,7 +838,7 @@ fn install_api(
                     move |html: String, css: String, script: String| -> String {
                         need!(perms, Permission::Ui, "ui");
                         if !script.trim().is_empty() {
-                            need!(perms, Permission::Dom, "dom");
+                            need!(perms, Permission::Page, "page");
                         }
                         match bridge.ui_overlay(&id, &html, &css, &script) {
                             Ok(overlay) => json!({ "ok": true, "value": overlay }).to_string(),
@@ -895,7 +856,7 @@ fn install_api(
                 "uiOverlayVisible",
                 Function::new(ctx.clone(), move |overlay: u32, visible: bool| -> String {
                     need!(perms, Permission::Ui, "ui");
-                    need!(perms, Permission::Dom, "dom");
+                    need!(perms, Permission::Page, "page");
                     match bridge.ui_overlay_visible(&id, overlay, visible) {
                         Ok(found) => json!({ "ok": true, "value": found }).to_string(),
                         Err(error) => error_envelope(&error),
@@ -911,7 +872,7 @@ fn install_api(
                 "uiOverlayRemove",
                 Function::new(ctx.clone(), move |overlay: u32| -> String {
                     need!(perms, Permission::Ui, "ui");
-                    need!(perms, Permission::Dom, "dom");
+                    need!(perms, Permission::Page, "page");
                     match bridge.ui_overlay_remove(&id, overlay) {
                         Ok(found) => json!({ "ok": true, "value": found }).to_string(),
                         Err(error) => error_envelope(&error),
@@ -927,7 +888,7 @@ fn install_api(
                 "uiInjectCss",
                 Function::new(ctx.clone(), move |slot: String, css: String| -> String {
                     need!(perms, Permission::Ui, "ui");
-                    need!(perms, Permission::Dom, "dom");
+                    need!(perms, Permission::Page, "page");
                     match bridge.ui_inject_css(&id, &slot, &css) {
                         Ok(()) => ok_envelope(Value::Null),
                         Err(error) => error_envelope(&error),
@@ -975,8 +936,7 @@ fn install_api(
 
 /// 跑一个钩子：`None` 未定义时直接算成功。
 ///
-/// `event_type` 是派发时给 `addEventListener` 用的事件名；空字符串表示按钩子名推导
-/// （`onHello` → `hello`）。debug 帧会显式传 `frame`。
+/// `event_type` 是派发时给事件 / frame 监听器用的事件名（start / ready / bye / stop / frame）。
 fn run_hook(
     context: &Context,
     deadline: &Arc<AtomicU64>,
@@ -1376,7 +1336,7 @@ const PRELUDE: &str = r#"
 
   // ── JSX 片段协议 ────────────────────────────────────────────────────────
   // SDK 的 JSX 运行时会把裸标签变成 { __coconut: 'script'|'html'|'css', text }：
-  //   <script>…</script> → Coconut.toolbox.runJs(...)
+  //   <script>…</script> → Coconut.page.run(...)
   //   <html>…</html>     → Coconut.ui.overlay({ html })
   //   <style>…</style>   → Coconut.ui.overlay({ css })
   function chunkOf(value) {
@@ -1397,30 +1357,46 @@ const PRELUDE: &str = r#"
     return chunk.text;
   }
 
-  // 已弃用的老 API：保留可调用，但第一次用会警告一次（不重复刷屏）
-  const deprecatedHits = Object.create(null);
-  function deprecated(name, replacement) {
-    if (deprecatedHits[name]) return;
-    deprecatedHits[name] = true;
-    try {
-      console.warn('[coconut] Coconut.' + name + ' 已 @deprecated，请改用 ' + replacement);
-    } catch (ignored) {}
-  }
-
   const Coconut = createEmitter();
+  const bus = createEmitter();
+  const eventIndex = new Map();
+  let definition = {};
+  let toolNames = [];
+  Coconut.define = function (next) {
+    if (!next || typeof next !== 'object') throw new TypeError('Coconut.define 需要一个钩子对象');
+    definition = next;
+    return Coconut;
+  };
+  Coconut.on = function (event, handler) {
+    if (typeof handler !== 'function') throw new TypeError('Coconut.on 的 handler 必须是函数');
+    const name = String(event);
+    let index = eventIndex.get(name);
+    if (!index) {
+      index = new Map();
+      eventIndex.set(name, index);
+    }
+    let entry = index.get(handler);
+    if (!entry) {
+      const wrapper = function (eventObject) {
+        return handler(eventObject && eventObject.detail);
+      };
+      entry = { wrapper: wrapper };
+      index.set(handler, entry);
+      bus.addEventListener(name, wrapper);
+    }
+    return function () { Coconut.off(name, handler); };
+  };
+  Coconut.off = function (event, handler) {
+    const name = String(event);
+    const index = eventIndex.get(name);
+    const entry = index && index.get(handler);
+    if (!entry) return false;
+    bus.removeEventListener(name, entry.wrapper);
+    index.delete(handler);
+    return true;
+  };
   Object.assign(Coconut, {
     plugin: meta,
-    runJs: function (code) {
-      deprecated('runJs', 'Coconut.toolbox.runJs');
-      return String(unwrap(coconut.runJs(String(code))));
-    },
-    callTool: function (tool, args) {
-      deprecated('callTool', 'Coconut.tools.call');
-      return unwrap(coconut.callTool(String(tool), JSON.stringify(args === undefined ? {} : args)));
-    },
-    fetch: function (url, options) {
-      return unwrap(coconut.fetch(String(url), JSON.stringify(options || {})));
-    },
     storage: {
       get: function (key, fallback) {
         const value = unwrap(coconut.getStorage(String(key)));
@@ -1437,7 +1413,7 @@ const PRELUDE: &str = r#"
         if (typeof opts === 'string') opts = { html: opts };
         var html = chunkText(opts.html, 'html');
         var css = chunkText(opts.css, 'css');
-        // script：页面侧执行的函数（需要 dom）。传函数对象或 <script> 片段都行。
+        // script：页面侧执行的函数（需要 page）。传函数对象或 <script> 片段都行。
         var script = '';
         if (typeof opts.script === 'function') {
           script = Function.prototype.toString.call(opts.script);
@@ -1458,35 +1434,18 @@ const PRELUDE: &str = r#"
       },
       injectCss: function (slot, css) { unwrap(coconut.uiInjectCss(String(slot), String(css))); return true; }
     },
-    /** 工具箱本身：页面脚本执行、回到启动器。 */
-    toolbox: {
-      /**
-       * 在工具箱页面里执行代码，返回页面侧的结果（已反序列化成 JS 值）。
-       *
-       *   1) 传字符串：当作函数体，必须自己 return：
-       *        Coconut.toolbox.runJs('return document.title')
-       *   2) 传函数对象：引擎取 Function.prototype.toString() 送到页面执行，
-       *      后面的参数会被 JSON 序列化后传进去：
-       *        Coconut.toolbox.runJs(function (name) {
-       *          return document.querySelector('[data-sf="sidebar"]').textContent + name
-       *        }, '！')
-       *
-       * ⚠️ 函数必须是**自包含**的：闭包里捕获的插件变量在页面里不存在，
-       *    要用的数据请走参数。返回值必须是能 JSON 序列化的东西；
-       *    async 函数跨不过进程边界（页面侧拿不到 Promise），会直接抛 TypeError。
-       */
-      runJs: function (code) {
+    /** 在工具箱页面里执行自包含同步函数（需要 page 权限）。 */
+    page: {
+      run: function (code) {
         const args = Array.prototype.slice.call(arguments, 1);
         const packed = JSON.stringify(args);
         if (typeof code === 'function') {
           if (code.constructor && code.constructor.name === 'AsyncFunction') {
-            throw new TypeError(
-              'Coconut.toolbox.runJs 不支持 async 函数：页面侧拿不到 Promise，请写成同步函数'
-            );
+            throw new TypeError('Coconut.page.run 不支持 async 函数：请写成同步函数');
           }
           const source = Function.prototype.toString.call(code);
           if (source.indexOf('[native code]') >= 0) {
-            throw new TypeError('Coconut.toolbox.runJs 不能执行原生 / 绑定函数');
+            throw new TypeError('Coconut.page.run 不能执行原生 / 绑定函数');
           }
           return unwrap(
             coconut.runJsValue('return (' + source + ').apply(undefined, ' + packed + ');')
@@ -1496,12 +1455,15 @@ const PRELUDE: &str = r#"
           code = chunkText(code, 'script');
         }
         if (typeof code !== 'string') {
-          throw new TypeError('Coconut.toolbox.runJs 需要字符串、函数或 <script> 片段');
+          throw new TypeError('Coconut.page.run 需要字符串、函数或 <script> 片段');
         }
         if (!args.length) return unwrap(coconut.runJsValue(code));
         return unwrap(coconut.runJsValue('return (' + code + ').apply(undefined, ' + packed + ');'));
-      },
-      /** 关掉工具箱页面，回到启动器首页（插件侧等同于「退出工具箱」）。 */
+      }
+    },
+    /** 工具箱控制。 */
+    toolbox: {
+      /** 关掉工具箱页面，回到启动器首页。 */
       exit: function () {
         unwrap(coconut.toolboxExit());
         return true;
@@ -1620,6 +1582,14 @@ const PRELUDE: &str = r#"
     const socket = createEmitter();
     socket.id = connection;
     socket.path = path || '';
+    socket.on = function (type, handler) {
+      if (typeof handler !== 'function') throw new TypeError('socket.on 的 handler 必须是函数');
+      const name = String(type);
+      if (name === 'message') addListener(socket, name, function (event) { return handler(String(event && event.data)); });
+      else if (name === 'close') addListener(socket, name, function (event) { return handler({ code: event && event.code, reason: event && event.reason, wasClean: event && event.wasClean }); });
+      else addListener(socket, name, function (event) { return handler(event && event.detail); });
+      return socket;
+    };
     socket.send = function (data) {
       return Boolean(unwrap(coconut.serverWsSend(Number(server), Number(connection), String(data))));
     };
@@ -1745,6 +1715,17 @@ const PRELUDE: &str = r#"
     return events.length;
   };
 
+  function addListener(target, type, fn) {
+    const map = listenersMap(target);
+    const key = String(type);
+    let list = map.get(key);
+    if (!list) {
+      list = [];
+      map.set(key, list);
+    }
+    list.push({ fn: fn, once: false, signal: null, abortHandler: null });
+  }
+
   const createHttpServer = function (options) {
     const opts = options === undefined || options === null ? {} : options;
     const host = String(opts.host === undefined || opts.host === null ? '127.0.0.1' : opts.host);
@@ -1753,6 +1734,13 @@ const PRELUDE: &str = r#"
     const server = createEmitter();
     server.id = Number(info.id);
     server.port = Number(info.port);
+    server.on = function (type, handler) {
+      if (typeof handler !== 'function') throw new TypeError('server.on 的 handler 必须是函数');
+      const name = String(type);
+      if (name === 'request') addListener(server, name, handler);
+      else addListener(server, name, function (event) { return handler(event && event.detail); });
+      return server;
+    };
     server.close = function () {
       try {
         unwrap(coconut.serverClose(server.id));
@@ -1768,10 +1756,7 @@ const PRELUDE: &str = r#"
     return server;
   };
 
-  Coconut.http = function (options) {
-    return createHttpServer(options);
-  };
-  Coconut.http.createServer = createHttpServer;
+  Coconut.http = { createServer: createHttpServer };
 
   // WebSocket 状态常量（和浏览器一致）
   const WS_CONNECTING = 0;
@@ -1779,7 +1764,7 @@ const PRELUDE: &str = r#"
   const WS_CLOSING = 2;
   const WS_CLOSED = 3;
 
-  Coconut.webSocket = function (url) {
+  const webSocketImpl = function (url) {
     if (typeof url !== 'string' || !url) throw new TypeError('webSocket(url) 需要一个地址');
     // 宿主是同步连接：wsConnect 返回时已经连上了，所以初始状态就是 OPEN。
     const info = unwrap(coconut.wsConnect(url));
@@ -1793,6 +1778,21 @@ const PRELUDE: &str = r#"
     socket.OPEN = WS_OPEN;
     socket.CLOSING = WS_CLOSING;
     socket.CLOSED = WS_CLOSED;
+    socket.on = function (type, handler) {
+      if (typeof handler !== 'function') throw new TypeError('socket.on 的 handler 必须是函数');
+      const name = String(type);
+      if (name === 'message') addListener(socket, name, function (event) { return handler(String(event && event.data)); });
+      else if (name === 'close') addListener(socket, name, function (event) { return handler({ code: event && event.code, reason: event && event.reason, wasClean: event && event.wasClean }); });
+      else if (name === 'open') {
+        // 宿主同步连接：注册时已经 OPEN，按约定立即回调一次，不再等迟到的 ws-open。
+        if (socket.readyState === WS_OPEN) {
+          try { handler(); } catch (error) { safeReport(error); }
+        } else {
+          addListener(socket, name, function () { return handler(); });
+        }
+      } else addListener(socket, name, handler);
+      return socket;
+    };
     socket.send = function (data) {
       if (socket.readyState !== WS_OPEN) {
         throw new DOMException('WebSocket 不在 OPEN 状态，不能发送', 'InvalidStateError');
@@ -1820,20 +1820,33 @@ const PRELUDE: &str = r#"
     return socket;
   };
 
-  Coconut.webSocket.CONNECTING = WS_CONNECTING;
-  Coconut.webSocket.OPEN = WS_OPEN;
-  Coconut.webSocket.CLOSING = WS_CLOSING;
-  Coconut.webSocket.CLOSED = WS_CLOSED;
+  const fetchImpl = function (url, options) {
+    return unwrap(coconut.fetch(String(url), JSON.stringify(options || {})));
+  };
+
+  Coconut.net = {
+    fetch: fetchImpl,
+    webSocket: webSocketImpl,
+    WebSocket: {
+      CONNECTING: WS_CONNECTING,
+      OPEN: WS_OPEN,
+      CLOSING: WS_CLOSING,
+      CLOSED: WS_CLOSED
+    }
+  };
 
   globalThis.Coconut = Coconut;
 
-  // ── Coconut.tools：异步 + 事件版的工具调用 ──────────────────────────────
+  // ── Coconut.tools：异步工具调用 ──────────────────────────────────────────
   //   tools.call(tool, args, { signal }) → Promise
-  //   事件：'result' / 'error'（detail 里有 { id, tool, args, result?, error?, aborted?, ms }）
+  //   Coconut.on('tool:result' / 'tool:error', handler) 订阅结果与失败
   let toolToken = 0;
   const toolPending = new Map();
 
-  Coconut.tools = createEmitter();
+  Coconut.tools = {
+    list: function () { return toolNames.slice(); },
+    has: function (name) { return toolNames.indexOf(String(name)) >= 0; }
+  };
 
   Coconut.tools.call = function (tool, args, options) {
     const name = String(tool);
@@ -1934,12 +1947,6 @@ const PRELUDE: &str = r#"
     return entries.length;
   };
 
-  // 页面没了：订阅作废，回调留给下一次 onHello 重新注册。
-  Coconut.addEventListener('bye', function () {
-    rafCallbacks.clear();
-    rafSubscribed = false;
-  });
-
   /** host 侧工具调用结束时回调：先派发事件，再 settle promise。 */
   globalThis.__coconut_tool_settle = function (payloadJson) {
     let payload = null;
@@ -1964,12 +1971,12 @@ const PRELUDE: &str = r#"
     };
     if (payload.ok) {
       detail.result = payload.result;
-      emit(Coconut.tools, 'result', detail);
+      emit(bus, 'tool:result', detail);
       entry.resolve(payload.result);
     } else {
       detail.error = String(payload.error || '工具调用失败');
       if (payload.aborted) detail.aborted = true;
-      emit(Coconut.tools, 'error', detail);
+      emit(bus, 'tool:error', detail);
       entry.reject(
         payload.aborted
           ? new DOMException(detail.error, 'AbortError')
@@ -1979,13 +1986,7 @@ const PRELUDE: &str = r#"
     return 1;
   };
 
-  // 事件 / 中止相关的标准名：既挂 Coconut 上，也直接挂全局，
-  // 插件里可以写 new Coconut.Event(...) 或 new AbortController()。
-  Coconut.Event = CoconutEvent;
-  Coconut.EventTarget = EventTarget;
-  Coconut.AbortController = AbortController;
-  Coconut.AbortSignal = AbortSignal;
-  Coconut.DOMException = DOMException;
+  // 中止相关标准名直接挂全局；V2 不再暴露 Coconut.Event / Coconut.EventTarget。
   globalThis.Event = CoconutEvent;
   globalThis.EventTarget = EventTarget;
   globalThis.AbortController = AbortController;
@@ -2022,13 +2023,10 @@ const PRELUDE: &str = r#"
 
   globalThis.__coconut_hook_invoke = function (argJson, typeOverride) {
     const name = String(current);
-    const fn = globalThis[name];
-    // 事件名由调用点显式给出（debug 帧是 'frame'）；没给就按钩子名推导。
+    // 事件名由调用点显式给出（调试帧是 'frame'）；没给就按钩子名推导。
     const eventType = typeOverride && String(typeOverride)
       ? String(typeOverride)
       : name.replace(/^on/, '').toLowerCase();
-    const listeners = Coconut.__listeners(eventType);
-    if (typeof fn !== 'function' && !listeners.length) { done = true; return false; }
     const finish = function (reason) {
       if (reason !== undefined) {
         if (typeof reason === 'string') error = reason;
@@ -2047,22 +2045,25 @@ const PRELUDE: &str = r#"
       finish(thrown);
       return false;
     }
-    // 生命周期也走事件：事件名就是 addEventListener 能订阅的名字。
-    const event = new CoconutEvent(eventType, { detail: arg });
+    if (name === 'onReady' && arg && Array.isArray(arg.tools)) {
+      toolNames = arg.tools.map(function (tool) {
+        if (typeof tool === 'string') return tool;
+        if (tool && typeof tool.name === 'string') return tool.name;
+        if (tool && tool.function && typeof tool.function.name === 'string') return tool.function.name;
+        return '';
+      }).filter(function (tool) { return tool.length > 0; });
+    }
+    if (eventType === 'frame') emit(bus, 'frame', arg);
+    if (name === 'onBye') {
+      rafCallbacks.clear();
+      rafSubscribed = false;
+    }
+    const fn = definition && definition[name];
     const jobs = [];
     try {
-      // 1) 全局钩子（等价于最先注册的监听器）：保留 onHello / onEvent / onStop 写法
       if (typeof fn === 'function') {
-        const result = fn.call(globalThis, arg);
+        const result = fn.call(Coconut, arg);
         if (result && typeof result.then === 'function') jobs.push(result);
-      }
-      // 2) 事件监听器：同步派发，异步结果收进 event.__pending
-      Coconut.dispatchEvent(event);
-      for (let i = 0; i < event.__pending.length; i++) jobs.push(event.__pending[i]);
-      // 钩子路径下监听器同步抛错仍然算这次钩子失败（socket/http 事件路径只记日志）
-      if (event.__errors.length) {
-        finish(event.__errors[0]);
-        return false;
       }
       if (jobs.length) {
         Promise.all(jobs).then(function () { finish(); }, function (reason) { finish(reason); });
@@ -2156,19 +2157,12 @@ mod tests {
         fn console_clear(&self) {
             *self.clears.lock().unwrap() += 1;
         }
-        fn run_js(&self, _plugin: &str, code: &str) -> Result<String, String> {
-            self.codes.lock().unwrap().push(code.to_string());
-            Ok("{\"ok\":1}".to_string())
-        }
         fn run_js_value(&self, _plugin: &str, code: &str) -> Result<Value, String> {
             self.codes.lock().unwrap().push(code.to_string());
             Ok(Value::from(1))
         }
-        fn call_tool(&self, _plugin: &str, tool: &str, args: &str) -> Result<String, String> {
-            self.tools.lock().unwrap().push(format!("{tool} {args}"));
-            Ok("{\"echo\":true}".to_string())
-        }
-        fn fetch(&self, _plugin: &str, url: &str, _opts: &str) -> Result<String, String> {            self.fetches.lock().unwrap().push(url.to_string());
+        fn fetch(&self, _plugin: &str, url: &str, _opts: &str) -> Result<String, String> {
+            self.fetches.lock().unwrap().push(url.to_string());
             Ok("{\"data\":[]}".to_string())
         }
         fn ui_overlay(&self, _plugin: &str, html: &str, css: &str, script: &str) -> Result<u32, String> {
@@ -2284,8 +2278,14 @@ mod tests {
     }
 
     fn plugin(source: &str, permissions: &[Permission]) -> Plugin {
-        let mut meta = crate::plugin::parse_meta(source, "test");
-        meta.permissions = permissions.to_vec();
+        let meta = crate::plugin::PluginMeta {
+            name: "test".to_string(),
+            version: "1.0.0".to_string(),
+            api_version: 2,
+            entry: "index.js".to_string(),
+            permissions: permissions.to_vec(),
+            ..Default::default()
+        };
         Plugin {
             id: "test".to_string(),
             path: None,
@@ -2311,31 +2311,32 @@ mod tests {
     }
 
     #[test]
-    fn runs_hooks_and_bridges_host_calls() {
+    fn define_hooks_run_and_bridge_host_calls() {
         let source = r#"
-function onStart() {
-  Coconut.log('started', 42);
-  Coconut.storage.set('seen', 1);
-  Coconut.callTool('get_ai_profiles', {});
-}
-async function onHello(info) {
-  await Coconut.callTool('set_setting', { key: 'a', value: true });
-  Coconut.log('hello ' + info.session);
-}
+Coconut.define({
+  onStart() {
+    Coconut.log('started', 42);
+    Coconut.storage.set('seen', 1);
+    Coconut.tools.call('list_projects', {});
+  },
+  onReady(info) {
+    Coconut.log('ready ' + info.session + ' ' + Coconut.tools.has('script'));
+  },
+});
 "#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
             plugin(
                 source,
-                &[Permission::Toolbox, Permission::Storage, Permission::Dom],
+                &[Permission::Toolbox, Permission::Storage, Permission::Page],
             ),
             recorder.clone(),
             tx,
             Duration::from_secs(5),
         );
         std::thread::sleep(Duration::from_millis(150));
-        worker.hello(json!({ "session": "s1" }));
+        worker.hello(json!({ "session": "s1", "tools": ["script", "result"] }));
         let (_, errors) = drain(&rx, Duration::from_millis(600));
         assert!(errors.is_empty(), "unexpected errors: {errors:?}");
         let logs = recorder.logs();
@@ -2344,56 +2345,25 @@ async function onHello(info) {
             "logs: {logs:?}"
         );
         assert!(
-            logs.iter().any(|line| line == "hello s1"),
-            "async hook did not resume after await: {logs:?}"
-        );
-        let tools = recorder.tools();
-        assert_eq!(tools.len(), 2, "tools: {tools:?}");
-        worker.stop();
-    }
-
-    #[test]
-    fn lifecycle_listeners_run_alongside_global_hooks() {
-        let source = r#"
-async function onStart() {
-  Coconut.log('hook-start');
-  Coconut.addEventListener('stop', function () {
-    Coconut.log('listener-stop');
-  });
-}
-"#;
-        let recorder = Arc::new(Recorder::default());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut worker = spawn(
-            plugin(source, &[]),
-            recorder.clone(),
-            tx,
-            Duration::from_secs(5),
-        );
-        let _ = drain(&rx, Duration::from_millis(200));
-        worker.stop();
-        let logs = recorder.logs();
-        assert!(
-            logs.iter().any(|line| line == "hook-start"),
+            logs.iter().any(|line| line == "ready s1 true"),
             "logs: {logs:?}"
         );
-        assert!(
-            logs.iter().any(|line| line == "listener-stop"),
-            "listener did not run: {logs:?}"
-        );
+        assert_eq!(recorder.tools().len(), 1, "tools: {:?}", recorder.tools());
+        worker.stop();
     }
 
     #[test]
     fn http_server_events_reach_the_js_handler() {
         let source = r#"
-function onStart() {
-  Coconut.log('started');
-  const server = Coconut.http.createServer({ port: 0 });
-  server.addEventListener('request', function (request, response) {
-    Coconut.log('request', request.path);
-    response.status(202).json({ path: request.path, body: request.body });
-  });
-}
+Coconut.define({
+  onStart() {
+    const server = Coconut.http.createServer({ port: 0 });
+    server.on('request', function (request, response) {
+      Coconut.log('request', request.path);
+      response.status(202).json({ path: request.path, body: request.body });
+    });
+  },
+});
 "#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2433,17 +2403,15 @@ function onStart() {
     }
 
     #[test]
-    fn websocket_client_uses_the_event_object_api() {
+    fn websocket_client_uses_the_on_api() {
         let source = r#"
-function onStart() {
-  const ws = Coconut.webSocket('ws://example.test');
-  ws.addEventListener('open', function () {
-    ws.send('hello');
-  });
-  ws.addEventListener('message', function (event) {
-    Coconut.log('got ' + event.data);
-  });
-}
+Coconut.define({
+  onStart() {
+    const ws = Coconut.net.webSocket('ws://example.test');
+    ws.on('open', function () { ws.send('hello'); });
+    ws.on('message', function (data) { Coconut.log('got ' + data); });
+  },
+});
 "#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2466,7 +2434,9 @@ function onStart() {
             "data": "world"
         }));
         let deadline = std::time::Instant::now() + Duration::from_millis(1000);
-        while std::time::Instant::now() < deadline && recorder.ws_sent.lock().unwrap().is_empty() {
+        while std::time::Instant::now() < deadline
+            && !recorder.logs().iter().any(|line| line == "got world")
+        {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(
@@ -2486,11 +2456,13 @@ function onStart() {
     #[test]
     fn console_goes_to_terminal_bus_and_not_log_file() {
         let source = r#"
-function onStart() {
-  Coconut.log('coconut-log');
-  console.log('terminal-line');
-  console.clear();
-}
+Coconut.define({
+  onStart() {
+    Coconut.log('coconut-log');
+    console.log('terminal-line');
+    console.clear();
+  },
+});
 "#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2513,7 +2485,7 @@ function onStart() {
 
     #[test]
     fn plugin_layer_eval_is_available() {
-        let source = "function onStart() { Coconut.log(String(eval('1 + 1'))); }";
+        let source = "Coconut.define({ onStart() { Coconut.log(String(eval('1 + 1'))); } });";
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
@@ -2530,9 +2502,11 @@ function onStart() {
     #[test]
     fn missing_permission_throws_instead_of_silently_working() {
         let source = r#"
-function onStart() {
-  Coconut.fetch('https://example.com');
-}
+Coconut.define({
+  onStart() {
+    Coconut.net.fetch('https://example.com');
+  },
+});
 "#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2553,7 +2527,7 @@ function onStart() {
 
     #[test]
     fn busy_loop_is_interrupted_by_the_timeout() {
-        let source = "function onStart() { while (true) {} }";
+        let source = "Coconut.define({ onStart() { while (true) {} } });";
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
@@ -2589,7 +2563,7 @@ function onStart() {
 
     #[test]
     fn syntax_error_reports_immediately() {
-        let source = "function onStart( {";
+        let source = "Coconut.define({ onStart() {";
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
@@ -2609,23 +2583,25 @@ function onStart() {
     #[test]
     fn ui_and_timer_apis_reach_the_bridge() {
         let source = r#"
-async function onStart() {
-  let ticks = 0;
-  const id = setInterval(function () {
-    ticks += 1;
-    if (ticks >= 2) {
-      clearInterval(id);
-      const overlayId = Coconut.ui.overlay({ html: '<b>X</b>' });
-      Coconut.ui.hide(overlayId);
-    }
-  }, 20);
-  await Coconut.sleep(80);
-}
+Coconut.define({
+  async onStart() {
+    let ticks = 0;
+    const id = setInterval(function () {
+      ticks += 1;
+      if (ticks >= 2) {
+        clearInterval(id);
+        const overlayId = Coconut.ui.overlay({ html: '<b>X</b>' });
+        Coconut.ui.hide(overlayId);
+      }
+    }, 20);
+    await Coconut.sleep(80);
+  },
+});
 "#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
-            plugin(source, &[Permission::Ui, Permission::Dom]),
+            plugin(source, &[Permission::Ui, Permission::Page]),
             recorder.clone(),
             tx,
             Duration::from_secs(5),
@@ -2642,19 +2618,21 @@ async function onStart() {
     }
 
     #[test]
-    fn tools_call_resolves_from_a_tool_result_job() {
+    fn tools_call_events_and_resolution() {
         let source = r#"
-        function onStart() {
-          Coconut.tools.addEventListener('result', function (event) {
-            Coconut.log('evt', event.detail.tool, JSON.stringify(event.detail.result));
-          });
-          Coconut.tools.call('get_result_summary', { a: 1 }).then(
-            function (value) { Coconut.log('resolved', JSON.stringify(value)); },
-            function (error) { Coconut.log('failed', String(error.message)); }
-          );
-          Coconut.log('started');
-        }
-        "#;
+Coconut.define({
+  onStart() {
+    Coconut.on('tool:result', function (detail) {
+      Coconut.log('evt', detail.tool, JSON.stringify(detail.result));
+    });
+    Coconut.tools.call('result', { a: 1 }).then(
+      function (value) { Coconut.log('resolved', JSON.stringify(value)); },
+      function (error) { Coconut.log('failed', String(error.message)); }
+    );
+    Coconut.log('started');
+  },
+});
+"#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
@@ -2669,7 +2647,7 @@ async function onStart() {
         }
         assert_eq!(
             recorder.tools(),
-            vec!["async 1 get_result_summary {\"a\":1}".to_string()],
+            vec!["async 1 result {\"a\":1}".to_string()],
             "tools: {:?}",
             recorder.tools()
         );
@@ -2682,7 +2660,7 @@ async function onStart() {
         let logs = recorder.logs();
         worker.stop();
         assert!(
-            logs.iter().any(|line| line == "evt get_result_summary {\"b\":2}"),
+            logs.iter().any(|line| line == "evt result {\"b\":2}"),
             "logs: {logs:?}"
         );
         assert!(
@@ -2694,16 +2672,18 @@ async function onStart() {
     #[test]
     fn tools_call_can_be_awaited_inside_a_hook() {
         let source = r#"
-        async function onStart() {
-          Coconut.log('started');
-          try {
-            const value = await Coconut.tools.call('get_result_summary', {});
-            Coconut.log('awaited', JSON.stringify(value));
-          } catch (error) {
-            Coconut.log('failed', String(error.message));
-          }
-        }
-        "#;
+Coconut.define({
+  async onStart() {
+    Coconut.log('started');
+    try {
+      const value = await Coconut.tools.call('result', {});
+      Coconut.log('awaited', JSON.stringify(value));
+    } catch (error) {
+      Coconut.log('failed', String(error.message));
+    }
+  },
+});
+"#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
@@ -2728,19 +2708,21 @@ async function onStart() {
     }
 
     #[test]
-    fn overlay_needs_ui_but_script_also_needs_dom() {
+    fn overlay_needs_ui_but_script_also_needs_page() {
         let source = r#"
-        function onStart() {
-          const id = Coconut.ui.overlay({ html: '<b>plain</b>' });
-          Coconut.log('plain', String(id));
-          try {
-            Coconut.ui.overlay({ html: '<b>x</b>', script: function (root) { return null; } });
-            Coconut.log('script-allowed');
-          } catch (error) {
-            Coconut.log('script-denied', String(error.message));
-          }
-        }
-        "#;
+Coconut.define({
+  onStart() {
+    const id = Coconut.ui.overlay({ html: '<b>plain</b>' });
+    Coconut.log('plain', String(id));
+    try {
+      Coconut.ui.overlay({ html: '<b>x</b>', script: function (root) { return null; } });
+      Coconut.log('script-allowed');
+    } catch (error) {
+      Coconut.log('script-denied', String(error.message));
+    }
+  },
+});
+"#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
@@ -2762,8 +2744,8 @@ async function onStart() {
             "只有 ui 权限时普通浮层应该可用: {logs:?}"
         );
         assert!(
-            logs.iter().any(|line| line.starts_with("script-denied") && line.contains("dom")),
-            "带 script 时应该因缺 dom 权限被拒: {logs:?}"
+            logs.iter().any(|line| line.starts_with("script-denied") && line.contains("page")),
+            "带 script 时应该因缺 page 权限被拒: {logs:?}"
         );
         assert_eq!(panels.len(), 1, "被拒的那次不该创建浮层: {panels:?}");
     }
@@ -2771,16 +2753,18 @@ async function onStart() {
     #[test]
     fn request_animation_frame_runs_on_page_ticks() {
         let source = r#"
-        let ticks = 0;
-        function onStart() {
-          const id = Coconut.ui.requestAnimationFrame(function (ts) {
-            ticks += 1;
-            Coconut.log('tick', String(ts));
-            if (ticks >= 2) Coconut.ui.cancelAnimationFrame(id);
-          });
-          Coconut.log('scheduled', String(id));
-        }
-        "#;
+let ticks = 0;
+Coconut.define({
+  onStart() {
+    const id = Coconut.ui.requestAnimationFrame(function (ts) {
+      ticks += 1;
+      Coconut.log('tick', String(ts));
+      if (ticks >= 2) Coconut.ui.cancelAnimationFrame(id);
+    });
+    Coconut.log('scheduled', String(id));
+  },
+});
+"#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
@@ -2818,93 +2802,29 @@ async function onStart() {
     }
 
     #[test]
-    fn event_target_supports_once_and_abort_signal() {
+    fn jsx_chunks_are_accepted_by_page_and_overlay() {
         let source = r#"
-        function onStart() {
-          const bus = new Coconut.EventTarget();
-          let hits = 0;
-          bus.addEventListener('tick', function (event) {
-            hits += 1;
-            Coconut.log('tick', String(event.type), String(event.detail.n));
-          });
-          const once = new Coconut.EventTarget();
-          once.addEventListener('only', function () { Coconut.log('once'); }, { once: true });
-          const controller = new AbortController();
-          const cancelled = new Coconut.EventTarget();
-          cancelled.addEventListener('gone', function () { Coconut.log('should-not-run'); }, {
-            signal: controller.signal
-          });
-          controller.abort();
-
-          bus.dispatchEvent(new Coconut.Event('tick', { detail: { n: 1 } }));
-          bus.dispatchEvent(new Coconut.Event('tick', { detail: { n: 2 } }));
-          once.dispatchEvent(new Coconut.Event('only'));
-          once.dispatchEvent(new Coconut.Event('only'));
-          cancelled.dispatchEvent(new Coconut.Event('gone'));
-          Coconut.log('hits', String(hits), String(controller.signal.aborted));
-
-          const caught = new Coconut.EventTarget();
-          caught.addEventListener('boom', function () { throw new Error('listener-boom'); });
-          const result = caught.dispatchEvent(new Coconut.Event('boom'));
-          Coconut.log('dispatch-ok', String(result));
-        }
-        "#;
-        let recorder = Arc::new(Recorder::default());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut worker = spawn(
-            plugin(source, &[]),
-            recorder.clone(),
-            tx,
-            Duration::from_secs(5),
-        );
-        let (_, errors) = drain(&rx, Duration::from_millis(300));
-        let logs = recorder.logs();
-        worker.stop();
-        assert!(errors.is_empty(), "errors: {errors:?}; logs: {logs:?}");
-        assert_eq!(
-            logs.iter().filter(|line| *line == "tick tick 1").count(),
-            1,
-            "logs: {logs:?}"
-        );
-        assert_eq!(
-            logs.iter().filter(|line| *line == "once").count(),
-            1,
-            "once 没生效: {logs:?}"
-        );
-        assert!(
-            !logs.iter().any(|line| line == "should-not-run"),
-            "signal 注销没生效: {logs:?}"
-        );
-        assert!(logs.iter().any(|line| line == "hits 2 true"), "logs: {logs:?}");
-        assert!(
-            logs.iter().any(|line| line == "dispatch-ok true"),
-            "监听器抛错不该打断派发: {logs:?}"
-        );
+Coconut.define({
+  onStart() {
+    const script = { __coconut: 'script', text: 'return 6 * 7' };
+    const html = { __coconut: 'html', text: '<b class="x">X</b>' };
+    const css = { __coconut: 'css', text: '.x{color:#fff}' };
+    Coconut.page.run(script);
+    const id = Coconut.ui.overlay({ html: html, css: css });
+    Coconut.log('overlay', String(id));
+    try {
+      Coconut.ui.overlay({ html: script });
+      Coconut.log('bad-kind');
+    } catch (error) {
+      Coconut.log('kind-guard', String(error.name));
     }
-
-    #[test]
-    fn jsx_chunks_are_accepted_by_run_js_and_overlay() {
-        let source = r#"
-        function onStart() {
-          // SDK 的 JSX 运行时会产出这种片段对象
-          const script = { __coconut: 'script', text: 'return 6 * 7' };
-          const html = { __coconut: 'html', text: '<b class="x">X</b>' };
-          const css = { __coconut: 'css', text: '.x{color:#fff}' };
-          Coconut.toolbox.runJs(script);
-          const id = Coconut.ui.overlay({ html: html, css: css });
-          Coconut.log('overlay', String(id));
-          try {
-            Coconut.ui.overlay({ html: script });
-            Coconut.log('bad-kind');
-          } catch (error) {
-            Coconut.log('kind-guard', String(error.name));
-          }
-        }
-        "#;
+  },
+});
+"#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
-            plugin(source, &[Permission::Dom, Permission::Ui]),
+            plugin(source, &[Permission::Page, Permission::Ui]),
             recorder.clone(),
             tx,
             Duration::from_secs(5),
@@ -2933,19 +2853,21 @@ async function onStart() {
     }
 
     #[test]
-    fn toolbox_run_js_accepts_function_objects() {
+    fn page_run_accepts_function_objects() {
         let source = r#"
-        function onStart() {
-          const result = Coconut.toolbox.runJs(function (a, b) {
-            return a + b;
-          }, 41, 'x');
-          Coconut.log('result', String(result));
-        }
-        "#;
+Coconut.define({
+  onStart() {
+    const result = Coconut.page.run(function (a, b) {
+      return a + b;
+    }, 41, 'x');
+    Coconut.log('result', String(result));
+  },
+});
+"#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
-            plugin(source, &[Permission::Dom]),
+            plugin(source, &[Permission::Page]),
             recorder.clone(),
             tx,
             Duration::from_secs(5),
@@ -2968,21 +2890,23 @@ async function onStart() {
     }
 
     #[test]
-    fn toolbox_run_js_rejects_async_functions() {
+    fn page_run_rejects_async_functions() {
         let source = r#"
-        function onStart() {
-          try {
-            Coconut.toolbox.runJs(async function () { return 1; });
-            Coconut.log('no-throw');
-          } catch (error) {
-            Coconut.log('rejected', String(error.name));
-          }
-        }
-        "#;
+Coconut.define({
+  onStart() {
+    try {
+      Coconut.page.run(async function () { return 1; });
+      Coconut.log('no-throw');
+    } catch (error) {
+      Coconut.log('rejected', String(error.name));
+    }
+  },
+});
+"#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
-            plugin(source, &[Permission::Dom]),
+            plugin(source, &[Permission::Page]),
             recorder.clone(),
             tx,
             Duration::from_secs(5),
@@ -2996,10 +2920,12 @@ async function onStart() {
     #[test]
     fn bye_reaches_the_onbye_hook() {
         let source = r#"
-        function onBye(info) {
-          Coconut.log('bye', String(info && info.session));
-        }
-        "#;
+Coconut.define({
+  onBye(info) {
+    Coconut.log('bye', String(info && info.session));
+  },
+});
+"#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
@@ -3019,16 +2945,18 @@ async function onStart() {
     #[test]
     fn frame_events_are_dispatched_under_their_own_type() {
         let source = r#"
-        function onStart() {
-          Coconut.addEventListener('frame', function (event) {
-            Coconut.log('frame-listener', String(event.detail.direction));
-          });
-        }
-        "#;
+Coconut.define({
+  onStart() {
+    Coconut.on('frame', function (event) {
+      Coconut.log('frame-listener', String(event.direction));
+    });
+  },
+});
+"#;
         let recorder = Arc::new(Recorder::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = spawn(
-            plugin(source, &[Permission::Debug]),
+            plugin(source, &[Permission::Events]),
             recorder.clone(),
             tx,
             Duration::from_secs(5),

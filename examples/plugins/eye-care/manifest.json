@@ -1,0 +1,10 @@
+{
+  "apiVersion": 2,
+  "id": "eye-care",
+  "name": "护眼滤镜",
+  "version": "2.0.0",
+  "description": "给工具箱加一层暖色滤镜，并显示一个小浮层",
+  "author": "椰果工具箱",
+  "entry": "index.js",
+  "permissions": ["ui", "page"]
+}

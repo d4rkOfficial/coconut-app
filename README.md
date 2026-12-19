@@ -1,6 +1,6 @@
 # 椰果工具箱启动器 · coconut-app
 
-Tauri 桌面启动器：本地打开椰果工具箱，并自动接管 AI 助手配置。
+Tauri 桌面启动器：本地打开椰果工具箱，并在启动器进程内提供插件宿主与页面宿主。
 
 现在**运行时不再依赖 Node、git、pnpm**：
 
@@ -16,7 +16,7 @@ Tauri 桌面启动器：本地打开椰果工具箱，并自动接管 AI 助手�
 - [`coconut-app-plugin-sdk`](https://github.com/d4rkOfficial/coconut-app-plugin-sdk) — 插件开发 SDK
   （示例 + 打包 / 热部署 / 自查 / 测试）
 
-写插件请用 SDK：里面已有完整示例、类型声明和一键热重载，不必照着本文件手写单文件。
+写插件请用 SDK：里面已有完整示例、类型声明、manifest 模板和一键热重载，不必照着本文件手写插件包。
 
 ---
 
@@ -45,7 +45,7 @@ Tauri 桌面启动器：本地打开椰果工具箱，并自动接管 AI 助手�
 - 静态文件服务
 - SvelteKit <code>/api/*</code> 反向代理
 - WebSocket 接管
-- AI 配置文件同步、主题透传、默认配置清理
+- 主题透传（`manage_settings`）、页面脚本桥（`script` 工具 `action=run`）、插件宿主
 - 窗口卸载 / 浏览器数据清理
 
 ---
@@ -141,7 +141,7 @@ cp manifest.json src-tauri/toolbox-static/manifest.json
 - 跟随系统昼夜主题，并通过 WS 把 <code>theme_mode</code> 透传到工具箱。
 - **标题栏左侧的太阳 / 月亮按钮**可以手动切换昼夜：点过之后就不再跟随系统，
   选择会写进 <code>settings.json</code> 的 <code>theme</code>，下次启动照旧，
-  并且会通过 WS 的 <code>set_setting theme_mode</code> 同步进工具箱。
+  并且会通过 WS 的 <code>manage_settings</code>（<code>action=set</code>、<code>key=theme_mode</code>）同步进工具箱。
 - **界面语言跟随操作系统**：简体中文 / 繁體中文 / 日本語 / 한국어，其它语言一律英文。
   判定用 <code>navigator.languages</code>（WebView2 直接给系统语言列表），
   <code>zh-Hant / zh-HK / zh-MO</code>（以及旧的 <code>zh-TW</code>）走繁体，其余 <code>zh-*</code> 走简体；语言标签统一用 <code>zh-Hans</code> / <code>zh-Hant</code>。
@@ -167,7 +167,7 @@ cp manifest.json src-tauri/toolbox-static/manifest.json
 ## 工具箱沉浸式外壳
 
 工具箱窗口同样没有系统标题栏。「启动工具箱」后，工具箱的 WS 首次握手（<code>hello</code>）
-会让启动器调用 <code>run_js</code> 把 <code>src-tauri/src/shell_inject.js</code> 注入页面
+会让启动器调用工具箱的 <code>script</code> 工具（<code>action=run</code>）把 <code>src-tauri/src/shell_inject.js</code> 注入页面
 （幂等，重连 / 刷新会重新挂载）：
 
 - sidebar 直接顶到窗口边缘，沉浸式全高；
@@ -176,7 +176,7 @@ cp manifest.json src-tauri/toolbox-static/manifest.json
 - 这段 padding 与活动工程的顶部工具栏都可以拖动窗口；
 - 拖动区只覆盖 sidebar 右侧的内容区：**sidebar 顶部（logo / 回主页入口）不参与拖动**，
   点击照常交给工具箱；
-- 顶部工具栏里的「WS 远程接管」「使用帮助」按钮隐藏（启动器已常驻接管）；
+- 顶部工具栏里的「WS 远程接管」按钮隐藏（启动器已常驻接管）；
 - **WS 接管被强制开启、且用户关不掉**：
   - 注入时把 <code>localStorage</code> 的 <code>wuwa-afyg:ws-prefs:enabled</code>
     写成 <code>1</code>、<code>wuwa-afyg:ws-prefs:url</code> 补成 <code>127.0.0.1:8765</code>，
@@ -196,8 +196,6 @@ cp manifest.json src-tauri/toolbox-static/manifest.json
 - Toast 位置改写：设置里是 <code>top-right</code>（或默认）时，强制成 <code>bottom-left</code>
   （右上角会压住窗口控制区），并写回 <code>wuwa-afyg:interaction-prefs:toast-position</code>；
   用户之后自己改成别的值就立即让位；
-- 屏蔽「缓存清理」入口：设置 → 数据 里的「缓存清理」导航按钮隐藏（「全部清理 / 清理本类」也一并隐藏）。
-  注意这只挡 UI，工具箱内置 AI 仍可用 <code>set_setting clear_cache</code>；
 - 图标缓存预热：打开工具箱后读本机 <code>/api/game/batch-images?entity=*</code>，把这些
   <code>/icons/*.webp</code> 塞进工具箱自己的 CacheStorage <code>data-cdn</code>，
   避免它再为同一批图发请求（每次会话只做一次，记在 <code>sessionStorage</code>）；
@@ -205,10 +203,6 @@ cp manifest.json src-tauri/toolbox-static/manifest.json
   <code>window.innerHeight - 24</code> 算、位置还能拖到 y≈12，会压住我们的标题栏。
   注入脚本给它加 <code>max-height: calc(100dvh - var(--coconut-titlebar-h) - 16px)</code>，
   并把 <code>top</code> 顶到标题栏下方 8px。
-- **不再自动打开 AI 悬浮窗**：以前每次 WS 握手都会 <code>btn.click()</code> 把它展开。
-  现在只有在确认工具箱里的 AI 助手是开启状态（或第一次使用）时才打开；
-  用户关了 AI 助手，注入脚本连 <code>.ai-assistant</code> 节点都不会去点（此时它压根不渲染）。
-
 > 工具箱的 JSON 缓存（IndexedDB <code>wuwa-afyg-cache</code> / store <code>kv</code>，
 > key 形如 <code>wuwa-afyg:v2:list:character</code>）存的是**它自己的数据源**
 > <code>https://static.nanoka.cc/ww/&lt;version&gt;/*.json</code> 的原始结构；
@@ -377,7 +371,7 @@ npm run frames   # assets/coconut/{open,blink}.png 对齐裁切 -> ui/coconut-{o
   版本号没动（Release 已存在）就整体跳过，不会重复发；
 - 仍然可以直接 push <code>v0.4.0</code> 这种 tag 发版（tag 名优先于 package.json）；
 - 手动 <code>workflow_dispatch</code> 只构建并上传 workflow artifact，不发版；
-- 构建前会先跑 <code>npm run builtin</code> 打包内置插件（现在 builtin/ 下没有子目录时自动跳过）；
+- 构建前会先跑 <code>npm run builtin</code> 校验并打包内置插件到 `builtin/out/`（运行时直接 `include_str!` 源码目录）；
 - 发版流程：改 <code>package.json</code> / <code>src-tauri/tauri.conf.json</code> /
   <code>src-tauri/Cargo.toml</code> 三处版本号 → 提交并 push 到 <code>main</code> 即可；
   想跳过版本号直接重发某个版本时，才手动打 tag：
@@ -536,149 +530,145 @@ WebView2 数据位于：
 
 ## 插件
 
-内置插件和用户插件走同一套 API。内置插件源码用 `include_str!` 编进 exe，启动时**导出到插件目录**，
-之后只从插件目录加载：用户改过 / 删过都以目录里的文件为准，只有文件缺失时才重新导出。
-插件系统在启动器进程内用 [rquickjs](https://github.com/DelSkayn/rquickjs)（QuickJS）跑 JS，
-插件通过 <code>Coconut.runJs</code> / <code>Coconut.callTool</code> 操作工具箱页面。
+插件是 `plugins/<id>/` 目录包：`manifest.json` + 单文件入口。启动器用 [rquickjs](https://github.com/DelSkayn/rquickjs)（QuickJS）在独立线程里执行每个插件，通过 `Coconut` 对象操作工具箱页面、调用工具、发网络请求与画浮层。完整契约见 [插件系统 V2 规格](docs/plugin-system-v2.md) 与 SDK 的 `docs/plugin-api.md`。
 
 ### 放哪、长什么样
 
 ~~~text
 %APPDATA%\com.coconut.launcher\plugins\
-  eye-care.js          用户插件：拖一个 .js 进来就能用
-  state.json           每个插件的 enabled / errors / lastError
-  storage\<id>.json    插件私有 KV（Coconut.storage）
+  debug-terminal\        内置插件包
+    manifest.json
+    index.js
+  my-plugin\             用户插件包
+    manifest.json
+    index.js
+  state.json             每个插件的 enabled / errors / lastError
+  storage\<id>.json      插件私有 KV（Coconut.storage）
 ~~~
 
-插件类型声明（`coconut-plugin.d.ts` + 生成好的 `tools.d.ts`）和 `generate-tools.mjs` **不在本仓库**，
-统一放在插件开发 SDK 里：
+`manifest.json`：
 
-- 仓库：[`coconut-app-plugin-sdk`](https://github.com/d4rkOfficial/coconut-app-plugin-sdk)
-- 类型与生成脚本：SDK 的 `plugin-api/`
-- 开发规则 / API 原文：SDK 的 `AGENTS.md` / `docs/plugin-api.md`
-
-`tools.d.ts` 是**根据工具箱包体生成**的工具表（143 个工具的名字 + 入参 JSON Schema），
-`deno check` 时 `Coconut.callTool` 能补全工具名、校验参数。工具箱更新后在 SDK 仓库里重新生成：
-
-~~~text
-deno task tools
-~~~
-
-> 写插件请直接用 [SDK 仓库](https://github.com/d4rkOfficial/coconut-app-plugin-sdk)：类型声明、esbuild
-> 打包、热部署、自查与示例都已配好（`deno task dev <插件id>`）。
-
-一个插件就是一个文件，开头用注释声明元数据：
-
-~~~js
-// @name        护眼滤镜
-// @version     1.0.0
-// @description 给工具箱加一层暖色滤镜，并显示一个小浮层
-// @permissions dom, ui
-// @mount       overlay
-
-async function onHello() {
-  Coconut.ui.injectCss('eye-care', 'html { filter: sepia(0.22) !important; }');
-  const id = Coconut.ui.overlay({ html: '<b>滤镜已启用</b>' });
-  await Coconut.sleep(3000);
-  Coconut.ui.hide(id);
+~~~json
+{
+  "apiVersion": 2,
+  "id": "my-plugin",
+  "name": "我的插件",
+  "version": "1.0.0",
+  "description": "一句话说明",
+  "author": "",
+  "entry": "index.js",
+  "permissions": ["toolbox", "page", "ui"]
 }
 ~~~
 
-- <code>@mount</code>：<code>overlay</code> = 用启动器提供的浮层容器；
-  <code>none</code> = 只自己写 DOM；
-- 目录里以 <code>_</code> 开头的文件会被跳过（用来放模板）；
-- 文件带 BOM 也没关系（会先剥掉）；拖进目录最多 3 秒自动加载。
+| 字段 | 规则 |
+| --- | --- |
+| `apiVersion` | 必填，必须为 `2` |
+| `id` | 可选；出现时必须等于目录名 |
+| `name` | 必填 |
+| `version` | 可选，默认 `0.0.0` |
+| `entry` | 可选，默认 `index.js`；必须是包内相对路径 |
+| `permissions` | 可选数组；只接受下表七个名字，`all` 展开为全部 |
+
+插件目录里以 `_` 或 `.` 开头的目录、`storage/`、`logs/` 不参与扫描。旧单文件 `.js` + `// @name` 头部注释的插件不加载，迁移方式见 SDK README。
 
 ### 权限
 
-| 权限 | 提供什么 | 说明 |
+| 权限 | 解锁 | 说明 |
 | --- | --- | --- |
-| <code>dom</code> | <code>Coconut.runJs</code> | 在工具箱页面里执行 JS 并等返回值 |
-| <code>toolbox</code> | <code>Coconut.callTool</code> | 调用工具箱任意 WS 工具（<code>manage_ai_profile</code> 等） |
-| <code>network</code> | <code>Coconut.fetch</code> | 走启动器 reqwest 发 HTTP，不限域名 |
-| <code>storage</code> | <code>Coconut.storage</code> | 插件私有 KV，落盘在 <code>plugins/storage/&lt;id&gt;.json</code> |
-| <code>ui</code> | <code>Coconut.ui</code> | 浮层（注册 / 显隐 / 移除）+ 页面 CSS 注入（需要同时有 <code>dom</code>） |
-| <code>server</code> | <code>Coconut.http</code> | 开本地 HTTP / WebSocket 服务（事件对象） |
-| <code>debug</code> | <code>onEvent</code> 里的原始帧 | 只读订阅 WS 收发帧（调试用） |
-| <code>all</code> | 以上全部 | 一次拿到全部权限（内置调试终端用的就是它） |
+| `toolbox` | `Coconut.tools.call`、`Coconut.toolbox.exit` | 调用工具箱工具（新版工具为 `phase` / `team` / `config` / `manage_settings` 等） |
+| `page` | `Coconut.page.run`、浮层 `script`、浮层显隐、CSS 注入 | 在工具箱页面里执行 JS |
+| `network` | `Coconut.net.fetch`、`Coconut.net.webSocket` | 由启动器 reqwest / tokio-tungstenite 代发，不受页面 CORS 限制 |
+| `storage` | `Coconut.storage` | 插件私有 KV |
+| `ui` | `Coconut.ui.overlay` / `show` / `hide` / `remove` / `injectCss` / rAF | 浮层与低频帧回调 |
+| `server` | `Coconut.http.createServer` | 本地 HTTP / WebSocket 服务 |
+| `events` | `onEvent` 与 `Coconut.on('frame')` 的原始 WS 帧 | 开发调试用 |
 
-权限在 Rust 侧强制：没声明的 API 直接抛错，不是靠文档约束。启动页「插件」弹窗里
-每个插件都会列出它要的权限。
+权限在 Rust 侧强制：没声明的 API 一调就抛错。启动页插件弹窗会列出每个插件申请的权限。
 
 ### 生命周期与 API
 
-| 钩子 | 时机 |
-| --- | --- |
-| <code>onStart()</code> | 插件线程起来（工具箱页面可能还没打开） |
-| <code>onHello(info)</code> | 工具箱页面就绪（<code>info.session</code> / <code>info.tools</code>） |
-| <code>onEvent(event)</code> | 结构化事件（<code>resync</code>、<code>debug</code> 下的原始帧） |
-| <code>onStop()</code> | 停用 / 重载 / 退出 |
-
-钩子可以写成 <code>async function</code>；<code>await</code> 一个同步 API 也没问题
-（宿主调用是同步的，只多走一次微任务）。可用 API：
+入口用 `Coconut.define({...})` 注册钩子：
 
 ~~~js
-Coconut.plugin            // { id, name, version, mount, permissions }
-Coconut.addEventListener('hello', handler) / removeEventListener
-Coconut.runJs(code)       // 代码是「函数体」（工具箱自己会包 async IIFE，别再套 IIFE）
-Coconut.callTool(name, args)
-Coconut.fetch(url, { method, headers, body | json })
-Coconut.http.createServer({ host, port })  // 事件对象：request / connection
-Coconut.webSocket(url)    // 事件对象：open / message / close
-Coconut.storage.get(key, fallback) / .set(key, value) / .delete(key) / .all()
-Coconut.ui.overlay({ html, css })  // → 浮层 id（引擎分配 z-index，后注册的在上）
-Coconut.ui.visible(id, true|false) / .show(id) / .hide(id) / .remove(id)
-Coconut.ui.injectCss(id, css)
-Coconut.launcher                  // { lang, toolboxVersion, gameVersion }
-Coconut.src.toolbox / .static     // { dir（本地路径）, url（本地服务地址） }
-Coconut.sleep(ms)                 // await Coconut.sleep(500)
-Coconut.log(...args)      // 写到 logs\plugins.log；console.* 只进内置调试终端
-Coconut.setTimeout / Coconut.setInterval / Coconut.clearTimeout / Coconut.clearInterval
+Coconut.define({
+  onStart() {
+    Coconut.log('started');
+  },
+  async onReady(info) {
+    Coconut.log('tools', info.tools.length);
+    const state = await Coconut.tools.call('manage_settings', { action: 'get' });
+    Coconut.log('theme', state?.theme_mode || '');
+  },
+  onEvent(event) {},
+  onBye(info) {},
+  onStop() {},
+});
 ~~~
 
-- 单个钩子超过 **10 秒**会被中断（QuickJS interrupt handler）；
-- 连续 **3 次**抛错自动停用，列表里标红并显示最后一次错误，用户可手动重新启用；
-- 插件线程互不影响：某个插件死循环不会拖住启动器（release 构建已改成
-  <code>panic = "unwind"</code>，并把 panic 位置写进
-  <code>%APPDATA%\com.coconut.launcher\panic.log</code>）。
+| 钩子 | 时机 |
+| --- | --- |
+| `onStart()` | 插件线程启动（工具箱页面可能还没打开） |
+| `onReady(info)` | 工具箱页面就绪；`info = { session, tools, launcher }`，刷新 / 重连后再次触发 |
+| `onEvent(event)` | 启动器下发的结构化事件；目前是 `events` 权限下的原始帧 `frame` |
+| `onBye(info)` | 页面会话结束 |
+| `onStop()` | 停用 / 重载 / 退出 |
+
+`Coconut.on(event, handler)` / `Coconut.off(event, handler)` 用于事件订阅，返回取消函数；支持 `frame`、`tool:result`、`tool:error`。
+
+可用 API：
+
+~~~js
+Coconut.define({ ... })                  // 生命周期钩子
+Coconut.on(event, handler) / off(...)    // 事件订阅，on 返回取消函数
+Coconut.plugin                           // 只读 manifest 元数据
+Coconut.launcher                         // { lang, toolboxVersion, gameVersion }
+Coconut.src                              // { toolbox: { dir, url }, static: { dir, url } }
+Coconut.tools.call(name, args, { signal })
+Coconut.tools.list() / has(name)
+Coconut.page.run(fnOrCode, ...args)      // 同步、自包含页面函数，返回真实值
+Coconut.toolbox.exit()
+Coconut.net.fetch(url, options)
+Coconut.net.webSocket(url)               // .on('open'|'message'|'close')、.send()、.close()
+Coconut.http.createServer({ host, port })
+Coconut.storage.get/set/delete/all
+Coconut.ui.overlay({ html, css, script })
+Coconut.ui.show/hide/visible/remove/injectCss/requestAnimationFrame/cancelAnimationFrame
+Coconut.log(...)                         // 写 logs\plugins.log
+Coconut.sleep(ms) / setTimeout / setInterval / clearTimeout / clearInterval
+~~~
+
+- 单个钩子超过 **10 秒**会被 QuickJS interrupt handler 中断；
+- 连续 **3 次**抛错自动停用，列表里标红并显示最后一次错误；
+- 插件线程互不影响；
+- `Coconut.tools.call` 不阻塞插件线程，支持 `AbortSignal`；
+- `Coconut.page.run` 在工具箱侧经新版 `script` 工具（`action=run`）的真 window 路径执行，
+  函数必须自包含且同步；`async` 函数直接抛 `TypeError`；
+- 浮层 HTML 由引擎净化（去掉 `script` / `iframe` / `on*` 属性 / `javascript:` URL），
+  要在页面里执行代码必须用 `script` 字段并申请 `page` 权限。
 
 ### 启动页「插件」弹窗
 
 右下角「插件」按钮打开，右上角 ✕ / `Esc` 关闭：
 
 - 标题栏：插件数 + 启用数（有报错转红），滚动时固定在顶部；右侧是添加插件 / 打开目录 / 重新扫描；
-- **添加插件**：展开安装抽屉，三种安装方式：
-  - **本地文件**：弹出系统文件管理器选择 `.js`（可多选），选完立即安装并启用；
-  - **远程链接**：粘贴指向 `.js` 文件的直链（GitHub Raw / Release 均可），
-    启动器 reqwest 下载后写入插件目录；文件名取自链接末段或 `Content-Disposition`；
-  - **拖拽**：把 `.js` 文件直接拖进弹窗（WebView 拖放事件）；
-  - 安装 = 校验文件名白名单（`<名字>.js`）→ 写入插件目录 → 立即重载，
-    权限仍然由 Rust 侧按插件头部声明强制；
-- 工具条：按名称 / id / 描述 / 权限搜索，按「全部 / 已启用 / 已停用 / 异常」筛选（带数量），
-  一键全部启用 / 停用；「清理死数据」会删除目录里已经不存在的插件留下的
-  <code>state.json</code> 条目与 <code>storage/&lt;id&gt;.json</code>；
-- 每行：状态点 + 名称 / 版本 / 徽标 + 描述 + 权限标签 + 错误信息（悬停看全），
-  右侧是启用开关与重载；
-- **启动器里不提供删除**（手动进插件目录删；内置插件也导出成文件，删掉后下次启动会重新导出）；
-  日志在 `logs/plugins.log`，弹窗内没有日志入口；`Ctrl+T` 是调试终端，`console.*` 只进终端。
-- 插件「免费模型」的开关就是它的启用状态（来自 SDK `examples/free-models`，不再内置）。
+- **添加插件**：选择插件包文件夹（系统目录选择器），或把文件夹拖进弹窗；安装 = 校验 `manifest.json` 与入口 → 复制到 `plugins/<id>/` → 立即重载；
+- 工具条：按名称 / id / 描述 / 作者 / 权限搜索，按「全部 / 已启用 / 已停用 / 异常」筛选，一键全部启用 / 停用；「清理死数据」删除目录里已不存在的插件留下的 `state.json` 条目与 `storage/<id>.json`；
+- 每行：状态点 + 名称 / 版本 / 徽标 + 描述 + 权限标签 + 错误信息，右侧是启用开关与重载；
+- 插件目录改动最多 3 秒被轮询发现；停用不会删除插件文件；启动器里不提供删除按钮。
 
 ### 内置插件：调试终端
 
-```text
+~~~text
 builtin/
-  debug-terminal.js        可读写调试终端源码（启动时导出到 plugins/）
-```
+  debug-terminal/
+    manifest.json        权限 all
+    index.js             可读写调试终端源码
+~~~
 
-- 权限是 `@permissions all`（全部权限：dom / toolbox / network / storage / ui / server / debug）。
-- 首次启动导出到 `plugins/debug-terminal.js`，之后以插件目录文件为准；用户可改 / 可删（删了下次启动会再导出）。
-- `Ctrl+T` / `Ctrl+\`` 开关，`Esc` 关闭。
-- 输入框支持插件层与 DOM 层 JS，`Tab` 切换层级；括号闭合回车运行，括号未闭合回车换行。
-- `console.*` 只进终端，`console.clear()` 清空终端；只有 `Coconut.log` 写 `logs/plugins.log`。
-- 终端通过启动器内部 `/debug/console` 轮询 console 环形缓冲，不新增公开插件 API。
-
-> 免费模型已经迁到插件 SDK 的 `examples/free-models`：插件用 `Coconut.http` 自己开
-> `/v1/models` 与 `/v1/chat/completions`，启动器不再内置 Rust 免费模型代理。
+- 首次启动导出到 `plugins/debug-terminal/`，之后以插件目录文件为准；文件缺失才重新导出。
+- `Ctrl+T` / `Ctrl+\`` 开关，`Esc` 关闭；`Tab` 在插件层与页面层之间切换。
+- `console.*` 只进终端，`Coconut.log` 才写 `logs/plugins.log`；终端通过启动器内部 `/debug/console` 读取 console 环形缓冲。
 
 ---
 
@@ -791,18 +781,20 @@ coconut-app/
     src/main.rs             Tauri 壳 / 命令 / 生命周期
     src/server.rs           Rust 静态服务 + 本地游戏数据 + WS + 更新 + 插件宿主桥
     src/i18n.rs             启动页文案本地化（5 种语言）
-    src/plugin.rs           插件元数据解析 / 状态落盘
-    src/plugin_rt.rs        QuickJS 运行时（钩子 / 超时 / 定时器 / 宿主 API）
-    src/plugin_host.rs      插件管理器（目录扫描 / 启停 / 日志 / 错误停用）
+    src/plugin.rs           插件清单校验（manifest V2）/ 状态落盘
+    src/plugin_rt.rs        QuickJS 运行时（define 钩子 / 超时 / 定时器 / 宿主 API）
+    src/plugin_host.rs      插件管理器（目录包扫描 / 启停 / 日志 / 错误停用）
     src/plugin_server.rs    插件 HTTP / WebSocket 服务与 WebSocket 客户端
     src/console_bus.rs      插件 console.* 的环形缓冲（调试终端轮询）
-    builtin/debug-terminal.js  内置调试终端源码（导出到插件目录）
     src/shell_inject.js     沉浸式外壳 + 插件浮层宿主
     build.rs                把 toolbox-static 打成内嵌压缩包
     toolbox-static/         构建时从 wuwa-afyg-tool 最新 Release 拉取（不入 Git）
     tauri.conf.json
     Cargo.toml
-  examples/plugins/eye-care.js    插件示例（护眼滤镜）
+  builtin/debug-terminal/   内置调试终端包（manifest.json + index.js）
+  examples/plugins/eye-care/ 最小 V2 插件包示例
+  examples-legacy/plugins/  V1 单文件插件归档
+  docs/plugin-system-v2.md  插件系统 V2 契约
   package.json
   README.md
 

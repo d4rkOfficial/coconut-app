@@ -228,7 +228,7 @@
                 <h2 id="plugins-title" data-i18n="plugins.title">插件</h2>
                 <span class="plugins-count" id="plugins-count">—</span>
               </div>
-              <p class="plugins-hint" id="plugins-hint" data-i18n="plugins.hint">拖一个 .js 进插件目录即可安装</p>
+              <p class="plugins-hint" id="plugins-hint" data-i18n="plugins.hint">把插件包文件夹放进插件目录，或点「添加插件」选择文件夹</p>
             </div>
           </div>
           <div class="plugins-head-actions">
@@ -299,7 +299,7 @@
             <span class="install-glyph" aria-hidden="true">＋</span>
             <div>
               <h2 id="install-title" data-i18n="plugins.add">添加插件</h2>
-              <p data-i18n="plugins.installSubtitle">从本地文件或远程链接安装 .js 插件</p>
+              <p data-i18n="plugins.installSubtitle">选择一个包含 manifest.json 的插件包文件夹</p>
             </div>
           </div>
           <button class="plugins-close" id="install-close" type="button" aria-label="关闭" data-i18n-title="plugins.closeTitle">
@@ -309,28 +309,16 @@
           </button>
         </header>
         <div class="install-body">
-          <div class="addtabs" id="addtabs" role="tablist">
-            <button class="on" type="button" data-tab="file" data-i18n="plugins.installFile">📁 从本地文件</button>
-            <button type="button" data-tab="url" data-i18n="plugins.installUrl">🔗 从远程链接</button>
-          </div>
           <div class="addview" id="addview-file">
             <label class="dropzone" id="install-dropzone">
-              <input type="file" id="install-file-input" accept=".js" multiple hidden />
               <span class="dropzone-ico" aria-hidden="true">⬆</span>
-              <strong data-i18n="plugins.installFileBtn">点击选择 .js 文件</strong>
-              <span class="dropzone-sub" data-i18n="plugins.installFileDesc">从系统文件管理器选择，或把文件拖到这里</span>
+              <strong data-i18n="plugins.installFileBtn">选择插件包文件夹</strong>
+              <span class="dropzone-sub" data-i18n="plugins.installFileDesc">从系统文件管理器选择含 manifest.json 的文件夹，或把文件夹拖到这里</span>
             </label>
-          </div>
-          <div class="addview" id="addview-url" hidden>
-            <div class="install-url-row">
-              <input id="plugins-url" type="url" autocomplete="off" spellcheck="false" data-i18n-placeholder="plugins.installUrlPlaceholder" placeholder="https://example.com/my-plugin.js" />
-              <button class="install-btn go" id="plugins-url-go" type="button" data-i18n="plugins.installBtn">安装</button>
-            </div>
-            <p class="install-hint" data-i18n="plugins.installUrlDesc">粘贴指向 .js 文件的直链（GitHub Raw / Release 均可）</p>
           </div>
         </div>
         <footer class="install-foot">
-          <span data-i18n="plugins.installHint">也可以直接把 .js 文件拖进这个弹窗完成安装</span>
+          <span data-i18n="plugins.installHint">插件包 = 一个目录：manifest.json + 入口脚本</span>
           <span class="plugins-kbd">Esc</span>
         </footer>
       </div>

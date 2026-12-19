@@ -3,14 +3,14 @@
 //! 布局（`%APPDATA%\com.coconut.launcher\`）：
 //! ```text
 //! plugins/
-//!   debug-terminal.js     内置插件，首次启动导出；之后以目录文件为准
-//!   my-plugin.js          用户插件，拖进来即可
+//!   debug-terminal/       内置插件目录（manifest.json + index.js）
+//!   my-plugin/            用户插件目录（manifest.json + entry）
 //!   state.json            每个插件的 enabled / errors / lastError
 //!   storage/<id>.json     插件私有 KV
 //! logs/plugins.log        插件日志（界面不提供查看入口，只看文件）
 //! ```
 
-use crate::plugin::{scan_plugins, Permission, Plugin, PluginInfo, PluginStates};
+use crate::plugin::{load_plugin, scan_plugins, Permission, Plugin, PluginInfo, PluginStates};
 use crate::plugin_rt::{self, PluginBridge, Signal, Worker};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -20,11 +20,11 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// 内置插件的源码。启动时先复制到插件目录，之后**只从插件目录加载**：
-/// 用户改过 / 删过都以目录里的文件为准；只有文件不存在时才重新导出。
-pub const BUILTIN_PLUGINS: &[(&str, &str)] = &[(
+/// 内置插件包（id、manifest.json、index.js）。启动时导出到插件目录，之后只从目录加载。
+pub const BUILTIN_PLUGINS: &[(&str, &str, &str)] = &[(
     "debug-terminal",
-    include_str!("../../builtin/debug-terminal.js"),
+    include_str!("../../builtin/debug-terminal/manifest.json"),
+    include_str!("../../builtin/debug-terminal/index.js"),
 )];
 
 /// 日志文件超过这个大小就滚成 `.1`（只留一份旧的，够排查即可）。
@@ -34,38 +34,47 @@ const LOG_BACKUPS: usize = 10;
 /// 目录轮询间隔：拖进新文件后最多这么久自动加载。
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 
-/// 把内置插件写到插件目录；已存在的文件只有「仍是上次导出的原样」时才随启动器更新，
-/// 用户改过就保留用户版本。
+/// 把内置插件包写到插件目录；已有文件保持用户版本，缺失才重新导出。
 fn materialize_builtins(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
-    for (id, source) in BUILTIN_PLUGINS {
-        let path = dir.join(format!("{id}.js"));
-        // 旁边记一份上次导出的原文：和当前文件一致 = 用户没改过，可以安全升级。
-        let marker = dir.join(format!(".{id}.builtin"));
-        let current = std::fs::read_to_string(&path).ok();
-        let previous = std::fs::read_to_string(&marker).ok();
-        if current.as_deref() == Some(*source) {
-            if previous.is_none() {
-                let _ = std::fs::write(&marker, source);
-            }
+    for (id, manifest, source) in BUILTIN_PLUGINS {
+        let package = dir.join(id);
+        let manifest_path = package.join("manifest.json");
+        let entry_path = package.join("index.js");
+        if manifest_path.is_file() && entry_path.is_file() {
             continue;
         }
-        let untouched = current.is_none() || previous.as_deref() == current.as_deref();
-        // 老版本没有 marker：第一次升级允许覆盖一次，把修复带给已有用户。
-        let legacy = previous.is_none();
-        if !(untouched || legacy) {
+        if let Err(error) = std::fs::create_dir_all(&package) {
+            eprintln!("[plugin] 创建内置插件目录 {id} 失败：{error}");
             continue;
         }
-        if let Err(error) = std::fs::write(&path, source) {
-            eprintln!("[plugin] 导出内置插件 {id} 失败：{error}");
-            continue;
+        if !manifest_path.exists() {
+            let _ = std::fs::write(&manifest_path, manifest);
         }
-        let _ = std::fs::write(&marker, source);
+        if !entry_path.exists() {
+            let _ = std::fs::write(&entry_path, source);
+        }
     }
 }
 
 fn is_builtin_id(id: &str) -> bool {
-    BUILTIN_PLUGINS.iter().any(|(builtin, _)| *builtin == id)
+    BUILTIN_PLUGINS.iter().any(|(builtin, _, _)| *builtin == id)
+}
+
+fn copy_dir_all(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = target.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_dir_all(&from, &to)?;
+        } else if kind.is_file() {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
 }
 
 /// 插件日志只写文件；`console.*` 走内置调试终端，不走这里。
@@ -277,43 +286,33 @@ impl Plugins {
         &self.dir
     }
 
-    /// 校验并把一份插件源码安装进插件目录（本地选择 / 远程下载共用）。
+    /// 校验并把一个插件包目录安装进插件目录。
     ///
-    /// - `filename`：目标文件名，必须是安全的 `<名字>.js`（禁止路径分隔符等）；
-    /// - 同名文件会被覆盖（相当于重装）；
-    /// - 安装成功后立刻重载：启用状态下直接跑起来。
-    pub fn install_js(&self, filename: &str, source: &str) -> Result<PluginInfo, String> {
-        // 文件名白名单：ASCII 字母 / 数字 / 点 / 下划线 / 连字符，必须以 .js 结尾。
-        // 插件 id 同时是 state.json 与 storage/<id>.json 的 key，放宽字符没好处。
-        let name = filename.trim();
-        let stem = name.strip_suffix(".js").unwrap_or("");
-        let plausible = !stem.is_empty()
-            && stem.len() <= 64
-            && stem
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-            && !stem.starts_with('_');
-        if !plausible {
-            return Err(format!(
-                "插件文件名不合法：{name}（应为字母 / 数字 / 连字符组成的 .js 文件）"
-            ));
-        }
-        let source = source.trim_start_matches('\u{feff}');
-        if source.trim().is_empty() {
-            return Err("插件文件是空的".into());
-        }
-
-        let path = self.dir.join(name);
+    /// - 源目录必须含合法 `manifest.json` 与入口文件；
+    /// - 目标目录 `plugins/<id>/` 会被源目录整体替换（同 id 重装）；
+    /// - 安装成功后立即重载：启用状态下直接跑起来。
+    pub fn install_dir(&self, source: &Path) -> Result<PluginInfo, String> {
+        let plugin = load_plugin(source)?;
+        let id = plugin.id.clone();
+        let target = self.dir.join(&id);
         std::fs::create_dir_all(&self.dir).map_err(|error| format!("创建插件目录失败：{error}"))?;
-        std::fs::write(&path, source).map_err(|error| format!("写入插件文件失败：{error}"))?;
-        self.log_line(format!(
-            "[plugin] 安装插件：{name}（{} 字节）",
-            source.len()
-        ));
+
+        let source_abs = std::fs::canonicalize(source)
+            .map_err(|error| format!("无法定位插件源目录：{error}"))?;
+        let target_abs = std::fs::canonicalize(&target).ok();
+        if target_abs.as_ref() != Some(&source_abs) {
+            if target.exists() {
+                std::fs::remove_dir_all(&target)
+                    .map_err(|error| format!("替换旧插件目录失败：{error}"))?;
+            }
+            copy_dir_all(&source_abs, &target)
+                .map_err(|error| format!("复制插件目录失败：{error}"))?;
+            self.log_line(format!("[plugin] 安装插件包：{id}"));
+        }
 
         self.refresh_catalog();
         // 安装成功即算完成：插件自身语法错误由 reload 记录到状态里，界面显示为「异常」
-        let _ = self.reload(stem);
+        let _ = self.reload(&id);
 
         let states = self
             .states
@@ -327,9 +326,9 @@ impl Plugins {
             .unwrap_or_default();
         catalog
             .iter()
-            .find(|plugin| plugin.id == stem)
+            .find(|plugin| plugin.id == id)
             .map(|plugin| PluginInfo::from_plugin(plugin, &states.state(&plugin.id)))
-            .ok_or_else(|| "安装后找不到插件（元数据可能损坏）".to_string())
+            .ok_or_else(|| "安装后找不到插件（清单可能损坏）".to_string())
     }
 
     fn log_line(&self, line: String) {
@@ -533,80 +532,93 @@ impl Plugins {
         let states = self.states.clone();
         let log = self.log.clone();
         let bridge = self.bridge.clone();
-        let storage_dir = self.storage_dir.clone();
         let state_path = self.state_path.clone();
         std::thread::Builder::new()
             .name("coconut-plugin-poller".into())
             .spawn(move || loop {
                 std::thread::sleep(POLL_INTERVAL);
                 materialize_builtins(&dir);
-                let existing: Vec<String> = catalog
+                let existing = catalog
                     .lock()
-                    .map(|items| items.iter().map(|plugin| plugin.id.clone()).collect())
+                    .map(|items| items.clone())
                     .unwrap_or_default();
-                let on_disk: Vec<String> = scan_plugins(&dir)
-                    .into_iter()
-                    .map(|plugin| plugin.id)
+                let mut next = scan_plugins(&dir);
+                for plugin in &mut next {
+                    plugin.builtin = is_builtin_id(&plugin.id);
+                }
+                let same = |a: &Plugin, b: &Plugin| {
+                    a.id == b.id && a.source == b.source && a.meta == b.meta
+                };
+                let changed = existing.len() != next.len()
+                    || existing
+                        .iter()
+                        .zip(next.iter())
+                        .any(|(old, new)| !same(old, new));
+                if !changed {
+                    continue;
+                }
+                // 新增 / 删除 / 内容或 manifest 变化：重建目录，停掉变化或消失的 worker。
+                let changed_ids: Vec<String> = existing
+                    .iter()
+                    .filter(|old| {
+                        next.iter()
+                            .find(|new| new.id == old.id)
+                            .map_or(true, |new| !same(old, new))
+                    })
+                    .map(|plugin| plugin.id.clone())
                     .collect();
-                let changed = on_disk.iter().any(|id| !existing.contains(id))
-                    || existing.iter().any(|id| !on_disk.contains(id));
-                if changed {
-                    // 新文件 / 被删文件：重建目录并起停对应的 worker
-                    let mut next = scan_plugins(&dir);
-                    for plugin in &mut next {
-                        plugin.builtin = is_builtin_id(&plugin.id);
+                if let Ok(mut slot) = catalog.lock() {
+                    *slot = next.clone();
+                }
+                if let Ok(mut running) = workers.lock() {
+                    for id in &changed_ids {
+                        if let Some(mut worker) = running.remove(id) {
+                            worker.stop();
+                        }
                     }
-                    if let Ok(mut slot) = catalog.lock() {
-                        *slot = next.clone();
-                    }
-                    let enabled_ids: Vec<String> = states
-                        .lock()
-                        .map(|states| {
-                            next.iter()
-                                .filter(|plugin| states.state(&plugin.id).enabled)
-                                .map(|plugin| plugin.id.clone())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if let Ok(mut running) = workers.lock() {
-                        running.retain(|id, _| enabled_ids.contains(id));
-                    }
-                    // 新出现的插件：启一个 worker（之前的实现只更新列表，从不启动）
-                    let Some(host) = bridge.lock().ok().and_then(|slot| slot.clone()) else {
+                }
+                let Some(host) = bridge.lock().ok().and_then(|slot| slot.clone()) else {
+                    continue;
+                };
+                let enabled_ids: Vec<String> = states
+                    .lock()
+                    .map(|states| {
+                        next.iter()
+                            .filter(|plugin| states.state(&plugin.id).enabled)
+                            .map(|plugin| plugin.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for plugin in &next {
+                    if !enabled_ids.contains(&plugin.id) {
                         continue;
-                    };
-                    for plugin in &next {
-                        if !enabled_ids.contains(&plugin.id) {
-                            continue;
-                        }
-                        let running = workers
-                            .lock()
-                            .map(|workers| workers.contains_key(&plugin.id))
-                            .unwrap_or(false);
-                        if running {
-                            continue;
-                        }
-                        let (tx, rx) = std::sync::mpsc::channel::<Signal>();
-                        let worker = plugin_rt::spawn(
-                            plugin.clone(),
-                            host.clone(),
-                            tx,
-                            plugin_rt::HOOK_TIMEOUT,
-                        );
-                        if let Ok(mut running) = workers.lock() {
-                            running.insert(plugin.id.clone(), worker);
-                        }
-                        pump_signals(
-                            plugin.id.clone(),
-                            rx,
-                            states.clone(),
-                            workers.clone(),
-                            state_path.clone(),
-                            log.clone(),
-                        );
-                        log.line(&format!("[plugin] {} 已启动（轮询发现新文件）", plugin.id));
                     }
-                    let _ = &storage_dir;
+                    let running = workers
+                        .lock()
+                        .map(|workers| workers.contains_key(&plugin.id))
+                        .unwrap_or(false);
+                    if running {
+                        continue;
+                    }
+                    let (tx, rx) = std::sync::mpsc::channel::<Signal>();
+                    let worker = plugin_rt::spawn(
+                        plugin.clone(),
+                        host.clone(),
+                        tx,
+                        plugin_rt::HOOK_TIMEOUT,
+                    );
+                    if let Ok(mut running) = workers.lock() {
+                        running.insert(plugin.id.clone(), worker);
+                    }
+                    pump_signals(
+                        plugin.id.clone(),
+                        rx,
+                        states.clone(),
+                        workers.clone(),
+                        state_path.clone(),
+                        log.clone(),
+                    );
+                    log.line(&format!("[plugin] {} 已启动（轮询发现新包 / 变更）", plugin.id));
                 }
             })
             .map(|_| ())
@@ -746,7 +758,7 @@ impl Plugins {
         true
     }
 
-    /// 原始 WS 帧：只发给声明了 `debug` 权限的插件。
+    /// 原始 WS 帧：只发给声明了 `events` 权限的插件。
     pub fn debug_frame(&self, frame: Value, outgoing: bool) {
         let debug_ids: Vec<String> = self
             .catalog
@@ -754,7 +766,7 @@ impl Plugins {
             .map(|items| {
                 items
                     .iter()
-                    .filter(|plugin| plugin.meta.has(Permission::Debug))
+                    .filter(|plugin| plugin.meta.has(Permission::Events))
                     .map(|plugin| plugin.id.clone())
                     .collect()
             })
@@ -847,14 +859,58 @@ mod tests {
                 .as_nanos()
         ));
         materialize_builtins(&root);
-        let path = root.join("debug-terminal.js");
-        assert!(path.is_file(), "built-in should be exported");
+        let path = root.join("debug-terminal").join("index.js");
+        let manifest = root.join("debug-terminal").join("manifest.json");
+        assert!(path.is_file(), "built-in entry should be exported");
+        assert!(manifest.is_file(), "built-in manifest should be exported");
+        let loaded = load_plugin(&root.join("debug-terminal")).expect("built-in manifest should load");
+        assert_eq!(loaded.id, "debug-terminal");
+        assert!(loaded.meta.has(Permission::Events));
         std::fs::write(&path, "// user edited\n").expect("write override");
         materialize_builtins(&root);
         assert_eq!(
             std::fs::read_to_string(&path).expect("read"),
             "// user edited\n"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn install_dir_copies_package_and_rejects_invalid_manifest() {
+        let root = std::env::temp_dir().join(format!(
+            "coconut-install-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let source = root.join("source").join("my-plugin");
+        std::fs::create_dir_all(&source).expect("mkdir source");
+        std::fs::write(
+            source.join("manifest.json"),
+            r#"{ "apiVersion": 2, "name": "My Plugin", "version": "1.2.3", "permissions": ["page"] }"#,
+        )
+        .expect("write manifest");
+        std::fs::write(source.join("index.js"), "Coconut.define({});").expect("write entry");
+
+        let plugins = Plugins::new(&root.join("data"));
+        let info = plugins.install_dir(&source).expect("install");
+        assert_eq!(info.id, "my-plugin");
+        assert_eq!(info.version, "1.2.3");
+        let target = plugins.dir().join("my-plugin");
+        assert!(target.join("manifest.json").is_file());
+        assert!(target.join("index.js").is_file());
+
+        let bad = root.join("source").join("bad");
+        std::fs::create_dir_all(&bad).expect("mkdir bad");
+        std::fs::write(
+            bad.join("manifest.json"),
+            r#"{ "apiVersion": 1, "name": "Bad" }"#,
+        )
+        .expect("write bad manifest");
+        std::fs::write(bad.join("index.js"), "1;").expect("write bad entry");
+        assert!(plugins.install_dir(&bad).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 

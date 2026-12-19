@@ -1,16 +1,11 @@
-// @name        调试终端
-// @version     2.2.0
-// @description 可读写调试终端：插件层 / DOM 层 JS、console 输出、括号感知回车
-// @permissions all
-// @mount       none
 //
-// 这是内置插件源码。启动器只在插件目录里没有 debug-terminal.js 时导出它；
+// 这是内置插件源码。启动器只在插件目录里没有 debug-terminal/ 时导出它；
 // 导出之后以插件目录里的文件为准（可以直接改 / 删 / 覆盖）。
 //
 // 实现上不新增公开 API：
-//   - DOM 层用 Coconut.toolbox.runJs（字符串 / 函数对象都行，函数会带参数送进页面）；
+//   - 页面层用 Coconut.page.run（字符串 / 函数对象都行，函数会带参数送进页面）；
 //   - 插件层用插件线程自己的 eval；
-//   - console.* 由启动器内部 /debug/console 环形缓冲提供，终端用 Coconut.fetch 轮询。
+//   - console.* 由启动器内部 /debug/console 环形缓冲提供，终端用 Coconut.net.fetch 轮询。
 
 const CONSOLE_ENDPOINT = 'http://127.0.0.1:47821/debug/console';
 let pollTimer = null;
@@ -369,7 +364,7 @@ const removeTerminal = () => {
 /** 挂载 / 重挂页面侧的终端：直接传函数对象，引擎负责序列化源码。 */
 const install = () => {
   try {
-    Coconut.toolbox.runJs(installTerminal);
+    Coconut.page.run(installTerminal);
     ready = true;
   } catch (error) {
     ready = false;
@@ -380,7 +375,7 @@ const install = () => {
 const feed = (text) => {
   if (!ready) return;
   try {
-    Coconut.toolbox.runJs(feedPage, text);
+    Coconut.page.run(feedPage, text);
   } catch (error) {
     ready = false;
   }
@@ -389,7 +384,7 @@ const feed = (text) => {
 const clear = () => {
   if (!ready) return;
   try {
-    Coconut.toolbox.runJs(clearPage);
+    Coconut.page.run(clearPage);
   } catch (error) {
     ready = false;
   }
@@ -399,10 +394,10 @@ const runDom = (code) => {
   // 用户当场敲的代码没法包成函数对象，只能给字符串（函数体，自己 return）。
   const wrapped = `return (async () => { const __value = await (${code}); return typeof __value === 'string' ? __value : JSON.stringify(__value); })()`;
   try {
-    feed(formatValue(Coconut.toolbox.runJs(wrapped)));
+    feed(formatValue(Coconut.page.run(wrapped)));
   } catch (error) {
     try {
-      feed(formatValue(Coconut.toolbox.runJs(`return (async () => { ${code}\n })()`)));
+      feed(formatValue(Coconut.page.run(`return (async () => { ${code}\n })()`)));
     } catch (inner) {
       feed(String((inner && inner.message) || inner));
     }
@@ -433,7 +428,7 @@ const runCommand = (command) => {
 const pollConsole = () => {
   let response;
   try {
-    response = Coconut.fetch(`${CONSOLE_ENDPOINT}?since=${cursor}`, {});
+    response = Coconut.net.fetch(`${CONSOLE_ENDPOINT}?since=${cursor}`, {});
   } catch (error) {
     return;
   }
@@ -462,7 +457,7 @@ const tick = () => {
     if (!ready) install();
     if (!ready) return;
     // pollPage 现在直接返回对象，不用再 JSON.parse 一次
-    const data = Coconut.toolbox.runJs(pollPage);
+    const data = Coconut.page.run(pollPage);
     for (const command of (data && data.commands) || []) runCommand(command);
     pollConsole();
   } catch (error) {
@@ -484,7 +479,7 @@ async function onStart() {
   Coconut.log('调试终端已加载（' + Coconut.plugin.version + '）');
 }
 
-async function onHello() {
+async function onReady() {
   install();
   if (!pollTimer) {
     pollTimer = Coconut.setInterval(() => {
@@ -503,14 +498,16 @@ async function onBye() {
 async function onStop() {
   stopPolling();
   try {
-    Coconut.toolbox.runJs(removeTerminal);
+    Coconut.page.run(removeTerminal);
   } catch (error) {
     /* 页面可能已经关闭 */
   }
   ready = false;
 }
 
-globalThis.onStart = onStart;
-globalThis.onHello = onHello;
-globalThis.onBye = onBye;
-globalThis.onStop = onStop;
+Coconut.define({
+  onStart,
+  onReady,
+  onBye,
+  onStop,
+});

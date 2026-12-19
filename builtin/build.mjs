@@ -1,18 +1,10 @@
 #!/usr/bin/env node
 /**
- * 内置脚本打包：把 `builtin/<名字>/index.js` 用 esbuild 压成单文件，
- * 产物写到 `builtin/out/<名字>.js`，再由 Rust（`include_str!`）编进 exe。
+ * 内置插件打包：把 `builtin/<名字>/index.js` 用 esbuild 压成单文件，
+ * 连同 `manifest.json` 写到 `builtin/out/<名字>/`，供本地检查 / 后续分发使用。
  *
- * 用法：
- *   npm run builtin            # 打包全部
- *   node builtin/build.mjs 免费模型目录名     # 只打一个
- *
- * 注意：
- * - 插件运行时是 QuickJS，没有 import/export，所以打包成 IIFE；
- * - 打包后钩子不在全局作用域里，**每个入口文件末尾要自己挂出去**：
- *     globalThis.onHello = onHello;
- * - `// @name` 这类头部注释会被 minify 掉，这里单独抽出来用 banner 放回去，
- *   否则插件元数据（名字 / 权限）会全部丢失。
+ * 启动器编译时直接 `include_str!` 内置插件源码目录（`builtin/<名字>/`），
+ * 所以运行时不依赖本脚本产物；`npm run builtin` 主要用于验证内置包能正常打包。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -30,54 +22,45 @@ function entryDirs() {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .filter((name) => name !== 'out' && name !== 'node_modules')
-    // `*.translate` / `*.bak` / 以 . 开头的是留档目录，不参与打包
     .filter((name) => !name.endsWith('.translate') && !name.endsWith('.bak') && !name.startsWith('.'))
     .filter((name) => !only || name === only)
     .filter((name) => fs.existsSync(path.join(here, name, 'index.js')));
 }
 
-/** 抽出文件开头连续的 `//` 注释块里的 `@xxx` 行（保留顺序）。 */
-function headerOf(source) {
-  const lines = source.replace(/\r\n/g, '\n').split('\n');
-  const header = [];
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      if (header.length) header.push('//');
-      continue;
-    }
-    if (!trimmed.startsWith('//')) break;
-    if (trimmed.startsWith('// @')) header.push(trimmed);
-  }
-  return header.join('\n');
-}
-
 async function buildOne(name) {
   const dir = path.join(here, name);
-  const entry = path.join(dir, 'index.js');
-  const source = fs.readFileSync(entry, 'utf8');
-  const header = headerOf(source);
-  if (!/^\/\/ @name/m.test(header)) {
-    throw new Error(`${name}/index.js 缺少 // @name 头部元数据`);
+  const manifestPath = path.join(dir, 'manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`${name}/manifest.json 不存在`);
   }
-  const outfile = path.join(outDir, `${name}.js`);
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  if (manifest.apiVersion !== 2) {
+    throw new Error(`${name}/manifest.json 的 apiVersion 必须为 2`);
+  }
+  if (!manifest.name) {
+    throw new Error(`${name}/manifest.json 缺少 name`);
+  }
+  const target = path.join(outDir, name);
+  fs.mkdirSync(target, { recursive: true });
+  fs.copyFileSync(manifestPath, path.join(target, 'manifest.json'));
+  const entry = path.join(dir, 'index.js');
   const result = await esbuild.build({
     entryPoints: [entry],
-    outfile,
+    outfile: path.join(target, 'index.js'),
     bundle: true,
     format: 'iife',
     platform: 'neutral',
     target: 'es2020',
+    charset: 'utf8',
     minify: true,
     legalComments: 'none',
-    banner: { js: `${header}\n` },
     logLevel: 'warning',
     metafile: true,
   });
-  const size = fs.statSync(outfile).size;
+  const size = fs.statSync(path.join(target, 'index.js')).size;
   const inputs = Object.keys(result.metafile.inputs).length;
   console.log(
-    `  ${name.padEnd(16)} ${String(inputs).padStart(2)} 个文件 → out/${name}.js  ${(
+    `  ${name.padEnd(16)} ${String(inputs).padStart(2)} 个文件 → out/${name}/index.js  ${(
       size / 1024
     ).toFixed(1)} KB`,
   );
@@ -86,9 +69,9 @@ async function buildOne(name) {
 fs.mkdirSync(outDir, { recursive: true });
 const names = entryDirs();
 if (!names.length) {
-  console.log('builtin/ 下没有可打包的脚本，跳过（免费模型已迁到 SDK 示例）');
+  console.log('builtin/ 下没有可打包的插件目录');
   process.exit(0);
 }
-console.log(`打包 ${names.length} 个内置脚本：`);
+console.log(`打包 ${names.length} 个内置插件：`);
 for (const name of names) await buildOne(name);
 console.log(`完成，产物在 ${path.relative(process.cwd(), outDir)}`);

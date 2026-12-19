@@ -885,7 +885,7 @@ button.plugins-cta.neon-busy {
   letter-spacing: 0.01em;
 }
 
-.plugin-perm.debug {
+.plugin-perm.events {
   border-color: color-mix(in srgb, var(--yellow) 48%, var(--line));
   background: var(--yellow-soft);
   color: var(--yellow);

@@ -19,6 +19,9 @@
     return "attached";
   }
 
+  // 之前注入失败留下的控制簇可能重复堆在工具栏里，重新挂载前先清掉。
+  for (const stale of document.querySelectorAll("#coconut-window-controls")) stale.remove();
+
   const DEFAULT_H = 44;
 
   // —— WS 桥：直接连启动器的窗口服务 ——
@@ -458,6 +461,17 @@
     return barHeight;
   };
 
+  // AI 助手悬浮窗：别顶到沉浸式标题栏下面（工具箱自己会把 top 设成 12 左右）。
+  const clampAssistant = () => {
+    const panel = document.querySelector(".ai-assistant");
+    if (!panel) return;
+    const minTop = titlebarHeight() + 8;
+    const top = Number.parseFloat(panel.style.top || "");
+    if (Number.isFinite(top) && top < minTop) {
+      panel.style.top = `${Math.round(minTop)}px`;
+    }
+  };
+
   // —— 内置 WS 终端 / 插件浮层 / 提示条 ——
   // —— 插件浮层宿主 ——
   // 插件只负责「给一段 html + 一段 css」，位置/层级由引擎管：
@@ -714,22 +728,30 @@
     attributeFilter: ["style", "class"],
   });
   setInterval(() => {
-    measure();
-    applyToastOverride();
-    hideWsPanel();
-    keepWsEnabled();
-    clampAssistant();
-    rewriteWorkshop();
-    if (!style.isConnected || !cluster.isConnected) schedule();
+    try {
+      measure();
+      applyToastOverride();
+      hideWsPanel();
+      keepWsEnabled();
+      clampAssistant();
+      rewriteWorkshop();
+      if (!style.isConnected || !cluster.isConnected) schedule();
+    } catch (error) {
+      /* 单个面板解析失败不能打断自愈 / 窗口控制连接 */
+    }
   }, 800);
 
-  forceWsEnabled(false);
-  sync();
+  // 先把幂等标记挂上，后续任何一步异常都不会让重复注入再堆一套控制簇。
+  window.__COCONUT_SHELL__ = { sync: schedule, send, measure };
+  try {
+    forceWsEnabled(false);
+    sync();
+  } catch (error) {
+    console.error("[coconut-shell] 初始化同步失败：", error);
+  }
   connect();
   setTimeout(() => {
     warmIconCache().catch(() => {});
   }, 1500);
-
-  window.__COCONUT_SHELL__ = { sync: schedule, send, measure };
   return "installed";
 })();
